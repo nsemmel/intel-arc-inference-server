@@ -1283,6 +1283,9 @@ foreach(S 1 4)
   foreach(R 0 1)
     b70_variant(dflash ROLE tp_sum ${S} ${R} NAME tp_cross_M8_K5120_G20_S${S}_F_R${R}_sum BUILD_IF DFLASH_TP_BUILT SOURCE ${TP_CL}
                      DEFINES TP_CROSS=1 M=8 K=5120 FOLD_G=20 S_LOC=${S} FOLDED=1 RANK=${R} TP_SUM=${S})
+    if(DFLASH_TP_BUILT)
+      add_tp_land_host_twin(tp_cross_M8_K5120_G20_S${S}_F_R${R}_sum)
+    endif()
   endforeach()
 endforeach()
 # the batched draft of several requests under tp - four blocks of up to 8 rows (M 32, kernels::dflash::kSeqsRows) for
@@ -1305,6 +1308,9 @@ foreach(R 0 1)
   b70_variant(dflash ROLE tp_sum 4 ${R} 32 NAME tp_cross_M32_K5120_G20_S4_F_R${R}_sum_MR32 BUILD_IF DFLASH_TP_BUILT
                    SOURCE ${TP_CL} DEFINES TP_CROSS=1 M=32 K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R} TP_SUM=4
                                            TP_MROWS=32)
+  if(DFLASH_TP_BUILT)
+    add_tp_land_host_twin(tp_cross_M32_K5120_G20_S4_F_R${R}_sum_MR32)
+  endif()
 endforeach()
 # ==== DFlash under tensor parallel (`--parallel tp --spec dflash`, Qwen3.8) ==== (end) ====
 

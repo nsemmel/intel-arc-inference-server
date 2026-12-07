@@ -10,6 +10,7 @@
 
 #include "kernels/dflash_kernels.h"
 #include "kernels/kernels.h"
+#include "kernels/tp_kernels.h"
 #include "loader/dflash_layout.h"
 #include "runtime/buffers.h"
 #include "runtime/control.h"
@@ -506,7 +507,8 @@ class Walk {
   void cross(const loader::DeviceWeight& w) {
     if (!tp_) return;
     const uint32_t s = w.kind == model::WeightKind::Int4 ? w.shape.S : 1u;
-    const std::string v = kd::tp_sum_variant(s, tp_->rank, M_);
+    const std::string v = tp_->land_host ? kernels::tp_land_host(kd::tp_sum_variant(s, tp_->rank, M_))
+                                         : kd::tp_sum_variant(s, tp_->rank, M_);
     {   // tp_send(partials, peer_land, ctr, own), grid (FOLD_G, M)
       l0::Kernel& k = kernel(v, "tp_send", kd::kWg);
       k.arg_ptr(0, b_.gout.ptr());
