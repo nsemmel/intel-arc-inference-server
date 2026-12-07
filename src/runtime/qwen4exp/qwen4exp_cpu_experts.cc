@@ -291,7 +291,7 @@ void CpuExperts::decide(bool log) {
                             (share_ > 1 ? " us a card's half expert at 1 / " : " us an expert at 1 / ") +
                             std::to_string(kVerifyRows) + " rows, PCIe " + std::to_string(int(pcie_us_ + 0.5)) +
                             " us, hand-off " + std::to_string(int(hand_us_[1] + 0.5)) + " us";
-  const char* isa = isa_ == cpu::Isa::Avx512 ? "AVX-512" : avx2_forced_ ? "AVX2 (forced)" : "AVX2";
+  const char* isa = isa_ == cpu::Isa::Avx512 ? "AVX-512" : isa_ == cpu::Isa::Neon ? "NEON" : avx2_forced_ ? "AVX2 (forced)" : "AVX2";
   if (!lo)
     std::fprintf(stderr, "experts: host-RAM experts read over PCIe (the CPU is slower on this machine: %s)\n",
                  costs.c_str());

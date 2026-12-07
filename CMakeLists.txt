@@ -34,7 +34,13 @@ add_compile_options(-Wall -Wextra -Werror)
 # Host instruction set: the oldest supported CPU is Broadwell (AVX2, FMA, BMI2, F16C; no AVX-512); every newer
 # x86-64 runs this build. FMA contraction stays off so host math rounds as written (the CPU references are
 # compared bitwise).
-add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=broadwell> $<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off>)
+# AArch64: ARMv8.2-A (NEON; no SVE, no BF16), the baseline of every Neoverse server core from N1 on.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+  set(B70_HOST_ARCH_FLAG -march=armv8.2-a)
+else()
+  set(B70_HOST_ARCH_FLAG -march=broadwell)
+endif()
+add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:${B70_HOST_ARCH_FLAG}> $<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=off>)
 # Static reflection (C++26 P2996 + P3394 annotations) in every C++ target: runtime/gpu_state.h's annotated state
 # structs sit in headers most targets include.
 add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-freflection>)

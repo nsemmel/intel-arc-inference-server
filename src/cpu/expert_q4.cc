@@ -2,6 +2,8 @@
 
 #if defined(__x86_64__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 #include <algorithm>
@@ -118,6 +120,42 @@ B70_AVX512 inline void tile_dot512(const uint32_t* tile, uint32_t ng, const floa
     for (int r = 0; r < R; ++r) acc[r] = _mm512_add_ps(acc[r], _mm512_mul_ps(gacc[r], sc));
   }
   for (int r = 0; r < R; ++r) _mm512_storeu_ps(res + r * 16, acc[r]);
+}
+#elif defined(__aarch64__)
+// One n-tile's 16 columns over k-groups [0, ng) from `tile` (its group g0), R rows of fp32 x (row stride ld, at
+// k = 64 g0): res[r][lane]. The AVX2 kernel's operations on every lane in the same order, four lanes a vector (lanes
+// 4h..4h+3), so the same bits: a lane never meets another before the store.
+template <int R>
+inline void tile_dot(const uint32_t* tile, uint32_t ng, const float* x, size_t ld, float* res) {
+  const uint32x4_t m0f = vdupq_n_u32(0xF);
+  const int32x4_t eight = vdupq_n_s32(8);
+  for (int h = 0; h < 4; ++h) {
+    float32x4_t acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = vdupq_n_f32(0.0f);
+    const uint32_t* t = tile;
+    for (uint32_t g = 0; g < ng; ++g, t += kTile) {
+      // the 16 lanes' f16 scales are 8 u32 at t + 128, two lanes a word (little-endian): lanes 4h..4h+3 in words 2h, 2h+1
+      const float32x4_t sc = vcvt_f32_f16(vreinterpret_f16_u32(vld1_u32(t + 128 + h * 2)));
+      float32x4_t gacc[R];
+      for (int r = 0; r < R; ++r) gacc[r] = vdupq_n_f32(0.0f);
+      for (int j = 0; j < 8; ++j) {
+        uint32x4_t w = vld1q_u32(t + j * 16 + h * 4);
+        float32x4_t c[8];
+        for (int i = 0; i < 8; ++i) {
+          c[i] = vcvtq_f32_s32(vsubq_s32(vreinterpretq_s32_u32(vandq_u32(w, m0f)), eight));
+          w = vshrq_n_u32(w, 4);
+        }
+        for (int r = 0; r < R; ++r) {
+          const float* xv = x + size_t(r) * ld + size_t(g) * 64 + j * 8;
+          float32x4_t a = vmulq_f32(c[0], vdupq_n_f32(xv[0]));
+          for (int i = 1; i < 8; ++i) a = vfmaq_f32(a, c[i], vdupq_n_f32(xv[i]));
+          gacc[r] = vaddq_f32(gacc[r], a);
+        }
+      }
+      for (int r = 0; r < R; ++r) acc[r] = vaddq_f32(acc[r], vmulq_f32(gacc[r], sc));
+    }
+    for (int r = 0; r < R; ++r) vst1q_f32(res + r * 16 + h * 4, acc[r]);
+  }
 }
 #endif
 template <int R, bool W>

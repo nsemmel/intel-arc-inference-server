@@ -2,6 +2,8 @@
 
 #if defined(__x86_64__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #include <pthread.h>
 #include <sched.h>
@@ -192,6 +194,58 @@ B70_AVX512 inline void acc_cols_avx512(const uint8_t* q, const uint16_t* s, uint
     for (int m = 0; m < M; ++m) part[c * M + m] = acc[c][m];
 }
 
+#elif defined(__aarch64__)
+// AVX2's 8 lanes as two NEON vectors. Each lane gets the AVX2 kernel's operations in the same order (vfmaq_f32 is fused
+// like _mm256_fmadd_ps; the f16 -> f32 scale conversion is exact), so the sums are the AVX2 kernel's bits.
+struct V8 {
+  float32x4_t lo, hi;
+};
+inline float hsum8(V8 v) {   // hsum256's order: ((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7))
+  const float32x4_t a = vaddq_f32(v.lo, v.hi);
+  const float32x2_t b = vadd_f32(vget_low_f32(a), vget_high_f32(a));
+  return vget_lane_f32(b, 0) + vget_lane_f32(b, 1);
+}
+template <int M, int C>
+inline void acc_cols_neon(const uint8_t* q, const uint16_t* s, uint32_t gs, const float* x, uint32_t K, V8* part) {
+  const uint16x8_t m0f = vdupq_n_u16(0x0F);
+  V8 acc[C][M];
+  for (int c = 0; c < C; ++c)
+    for (int m = 0; m < M; ++m) acc[c][m] = part[c * M + m];
+  for (uint32_t g = 0; g < gs; ++g) {
+    float sc[C], nsc[C];   // scale and -8 x scale: w = fma(code, scale, -8 scale), exact
+    for (int c = 0; c < C; ++c) {
+      sc[c] = common::f16_to_f32(s[size_t(c) * gs + g]);
+      nsc[c] = -8.0f * sc[c];
+    }
+    const float* xg = x + size_t(g) * kGroup;
+    for (int t = 0; t < 4; ++t) {   // bytes 8t..8t+7: low nibbles k = 8t.., high nibbles k = 32 + 8t..
+      V8 xl[M], xh[M];
+      for (int m = 0; m < M; ++m) {
+        const float* pl = xg + size_t(m) * K + 8 * t;
+        xl[m] = {vld1q_f32(pl), vld1q_f32(pl + 4)};
+        xh[m] = {vld1q_f32(pl + 32), vld1q_f32(pl + 36)};
+      }
+      for (int c = 0; c < C; ++c) {
+        const uint16x8_t b = vmovl_u8(vld1_u8(q + (size_t(c) * gs + g) * 32 + 8 * t));
+        const uint16x8_t bl = vandq_u16(b, m0f), bh = vshrq_n_u16(b, 4);
+        const float32x4_t scv = vdupq_n_f32(sc[c]), nscv = vdupq_n_f32(nsc[c]);
+        const V8 wl = {vfmaq_f32(nscv, vcvtq_f32_u32(vmovl_u16(vget_low_u16(bl))), scv),
+                       vfmaq_f32(nscv, vcvtq_f32_u32(vmovl_u16(vget_high_u16(bl))), scv)};
+        const V8 wh = {vfmaq_f32(nscv, vcvtq_f32_u32(vmovl_u16(vget_low_u16(bh))), scv),
+                       vfmaq_f32(nscv, vcvtq_f32_u32(vmovl_u16(vget_high_u16(bh))), scv)};
+        for (int m = 0; m < M; ++m) {
+          acc[c][m].lo = vfmaq_f32(acc[c][m].lo, wl.lo, xl[m].lo);
+          acc[c][m].hi = vfmaq_f32(acc[c][m].hi, wl.hi, xl[m].hi);
+          acc[c][m].lo = vfmaq_f32(acc[c][m].lo, wh.lo, xh[m].lo);
+          acc[c][m].hi = vfmaq_f32(acc[c][m].hi, wh.hi, xh[m].hi);
+        }
+      }
+    }
+  }
+  for (int c = 0; c < C; ++c)
+    for (int m = 0; m < M; ++m) part[c * M + m] = acc[c][m];
+}
+
 #endif
 
 // Columns per pass by rows: M * C accumulators, 8..12 of the 16 ymm registers (the AVX-512 kernel has 32 and keeps the table).
@@ -245,6 +299,8 @@ constexpr uint32_t kBlock = 16;   // columns a thread keeps partial sums for whi
 #if defined(__x86_64__)
 B70_RANGE(avx2, acc_cols_avx2, __m256, hsum256, )
 B70_RANGE(avx512, acc_cols_avx512, __m512, _mm512_reduce_add_ps, B70_AVX512)
+#elif defined(__aarch64__)
+B70_RANGE(neon, acc_cols_neon, V8, hsum8, )
 #endif
 
 #define B70_TABLE(NAME, PH) \
@@ -263,6 +319,15 @@ DnFn dn_fn(Isa isa, uint32_t M) {
   static const DnFn a2[] = B70_TABLE(avx2, down);
   static const DnFn a5[] = B70_TABLE(avx512, down);
   return (isa == Isa::Avx512 ? a5 : a2)[M - 1];
+}
+#elif defined(__aarch64__)
+GuFn gu_fn(Isa, uint32_t M) {
+  static const GuFn n[] = B70_TABLE(neon, gate_up);
+  return n[M - 1];
+}
+DnFn dn_fn(Isa, uint32_t M) {
+  static const DnFn n[] = B70_TABLE(neon, down);
+  return n[M - 1];
 }
 #endif
 
@@ -287,7 +352,7 @@ void run_job(void* p, unsigned, unsigned) {
 
 }  // namespace
 
-const char* isa_name(Isa i) { return i == Isa::Avx512 ? "avx512" : "avx2"; }
+const char* isa_name(Isa i) { return i == Isa::Avx512 ? "avx512" : i == Isa::Neon ? "neon" : "avx2"; }
 bool cpu_has_avx512() {
 #if defined(__x86_64__)
   __builtin_cpu_init();
