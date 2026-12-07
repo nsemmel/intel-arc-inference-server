@@ -74,7 +74,8 @@ The modes:
 - One card (`--parallel 1`): the whole engine on one card.
 - `tp`, tensor parallel (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini): every layer is split over both
   cards, with half the attention heads and half the MLP (or half of every expert) on each. After each split layer the
-  cards add their halves by writing straight into each other's memory over PCIe (peer-to-peer, P2P). This is the
+  cards add their halves by writing straight into each other's memory over PCIe (peer-to-peer, P2P), or, on cards
+  without peer access, through pinned host memory (`--tp-landing host`, below). This is the
   fastest way to serve one request, at the full context. With `--max-num-seqs` above 1 one model copy serves up to 8
   requests (4 beside a DFlash drafter) on one KV cache split over both cards.
 - `replica` (Qwen3.8, Qwen4-35B-A3B, Inkling 2 Mini): a complete copy of the model on each card, one engine per card,
@@ -136,6 +137,15 @@ The stamp fills a whole line because every 64-byte line of the landing buffer mu
 data is written as whole lines too. When sixteen 4-byte stamps shared one line, each written by a separate store, a
 stamp could reach the reader after its flag: the reader saw the flag of call n with the stamp of call n - 2, and one
 to three requests in a few dozen failed. With one stamp per line the failures went to zero.
+
+Two cards that cannot reach each other's memory (a root complex that does not route peer-to-peer) run the same
+protocol on the host route, `--tp-landing host`: each card's landing buffer is pinned host memory that both cards
+reach, and the sender writes data, stamp and flag there with the same stores. The reader cannot poll host memory
+with the protocol's system-scope atomic loads. The Xe2 L3 caches host memory and is snooped only on a miss, and an
+atomic load is an atomic operation in the L3, so once a polled line is in the L3 the writer's later stores never
+show. The host route's readers are therefore separate builds of the crossing kernels, `_LH` (`TP_LAND_HOST=1`,
+`src/kernels/tp_wire.h`), that read every landing word with an uncached load (L1 and L3 uncached), which reads host
+memory each time.
 
 ## Speculative decoding
 
@@ -326,7 +336,7 @@ enumerated at all. The engine respects it and never sets it, and under a mask ev
 Before any weight is read, the hardware gate (`cli/hardware_check.h`) checks what the driver shows: one or two Intel
 Arc Pro B70s (vendor 0x8086, device id 0xE223; a B65 runs with a note that it is untested, a B60 only under
 ALLOW_B60_EXPERIMENT=1 with the experimental disclaimer), the Xe-core count the
-kernels are built for (32), and peer access both ways when there are two cards (except `b70-serve --parallel replica`). The fit checks that run before a
+kernels are built for (32), and peer access both ways when there are two cards (except `b70-serve --parallel replica` and `--tp-landing host`). The fit checks that run before a
 device opens use the memory sizes the gate read from the cards.
 
 ### What makes this hard

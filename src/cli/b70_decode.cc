@@ -136,6 +136,11 @@ struct Flags {
                "tp (Qwen3.8): tensor parallel, every layer split over two cards\n"
                "(--prefill and --spec mtp / auto run on both cards).")]]
   std::string parallel = "auto";
+  [[=Help("peer|host", "--parallel tp: where a crossing lands. peer (the default): the other\n"
+                       "card's VRAM, which needs peer access between the cards; host: pinned\n"
+                       "host memory both cards reach, for cards without peer access (decode\n"
+                       "only so far: no --prefill).")]]
+  std::string tp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N); an override, it implies pp.")]] Arg<std::string> pipeline_split{"auto"};
   [[=Help("N|auto", "Kolibri-1 / Qwen3.8-Flash-Next: load only the first N layers\n"
                     "(development mode; Flash-Next also takes auto). Flash-Next without it loads whole: the\n"
@@ -1186,6 +1191,15 @@ int run(int argc, char** argv) {
   if (!f.weights_cache.empty() && !cli::qwen4exp::is_qwen4exp(path))   // the others load in 10-20 s, little of it repack
     std::print(stderr, "--weights-cache: only Qwen3.8-Flash-Next's load reads repacked weights from it; ignored for this "
                "model\n");
+  // --tp-landing, before any family's dispatch (each opens the two-card gate)
+  if (f.tp_landing != "peer" && f.tp_landing != "host")
+    throw std::runtime_error("--tp-landing expects peer or host, got '" + f.tp_landing + "'");
+  if (f.tp_landing == "host" && f.parallel != "tp")
+    throw std::runtime_error("--tp-landing host belongs to --parallel tp");
+  if (f.tp_landing == "host" && (inkling || cli::qwen4exp::is_qwen4exp(path)))
+    throw std::runtime_error("--tp-landing host: only Qwen3.8 has the host route so far");
+  cli::allow_pair_without_peer = f.tp_landing == "host";
+  if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
   if (inkling) return run_inkling(path, f);
   const std::string ids_path = f.ids;
   uint32_t n = f.n.value, depth = f.depth.value, tg = f.tg.value, steps = f.steps.value,
@@ -1480,6 +1494,7 @@ int run(int argc, char** argv) {
     ta.kv = kv_cache;
     ta.check_len = check_len;
     ta.prefill = prefill || have_prefill_len;
+    ta.host_landing = f.tp_landing == "host";
     ta.bench_prefill = have_prefill_len;
     ta.chunk = pp_chunk;
     ta.backend = pp_path.backend;

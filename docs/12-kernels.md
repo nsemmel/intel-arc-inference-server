@@ -1512,7 +1512,7 @@ in a directory or file of `src/kernels/` and are described in their source heade
 | `qwen4exp/` | Qwen3.8-Flash-Next and Qwen4-35B-A3B: the block-selection attention, experts, hyper-connections, per-layer embeddings, multi-token head (below) |
 | `inkling2/` | Inkling 2 Mini: the FP32 residual and depth mix, the rows into the attention cache, the int8 prompt linears, the drafter's inputs |
 | `dflash/` | the DFlash 2 drafter: its attention over the context ring, the candidate lists and the selector walk |
-| `tp.cl`, `prefill/pf_tp.cl` | tensor parallel: the all-reduce after each row-parallel linear by P2P writes, and one card's half of the argmax |
+| `tp.cl`, `prefill/pf_tp.cl` | tensor parallel: the all-reduce after each row-parallel linear by P2P writes, and one card's half of the argmax. Every crossing binary has a `TP_LAND_HOST=1` twin named `<name>_LH` for `--tp-landing host`, whose landing is pinned host memory read with uncached loads (`tp_wire.h`) |
 | `noop.cl`, `ctrl_read.cl`, `bw_sum.cl` | measurement helpers: per-launch fixed cost, a control-block read, a read-only bandwidth probe |
 
 ### Flash-Next and Qwen4-35B-A3B (`qwen4exp/`)

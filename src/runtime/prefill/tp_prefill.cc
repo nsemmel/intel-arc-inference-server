@@ -252,6 +252,9 @@ bool TpEngine::prefill_overlaps() const { return pf_ && pf_->overlaps(); }
 
 void TpEngine::prepare_prefill() {
   if (pf_) return;
+  if (opt_.host_landing)
+    throw std::runtime_error("--parallel tp --prefill: the prefill's crossing (copy-engine sends into the other "
+                             "card's VRAM) has no host route yet; run the prompt by decode replays (no --prefill)");
   if (prefill::profile_enabled())
     throw std::runtime_error("--parallel tp --prefill: B70_PREFILL_PROFILE's per-phase waits would stall one card on "
                              "a crossing the other card's list has not been given yet; profile one card instead");

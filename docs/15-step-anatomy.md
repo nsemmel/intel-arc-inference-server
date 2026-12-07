@@ -88,7 +88,8 @@ half of the row-parallel linears (`out_proj`, `o_proj`, `down`, whose partial ou
 half the vocabulary of the output head.
 
 One token is one replay of each card's list, submitted back to back. After each row-parallel linear, a card writes its
-partial result straight into the other card's landing buffer (a peer-to-peer write over PCIe), and the next residual
+partial result straight into the other card's landing buffer (a peer-to-peer write over PCIe; with `--tp-landing host`
+into its own landing in pinned host memory, which the other card reads), and the next residual
 fold waits there for the other half. The two lists therefore order themselves with no host round trip, and both cards
 end up holding the same residual, bitwise.
 
@@ -142,7 +143,8 @@ The delta-net step of a verify list defers its state update, so a rejected row l
 requests on a card each request has its own state, lists and drafter session, and a step of several requests is one
 batched draft of their blocks and one verify list over their rows: 16 rows, 8 each at two requests and 4 each at three
 or four. Under `tp` each card runs its half of every layer (half the heads, half of every expert), and the cards add
-their halves over the peer-to-peer protocol of [04-architecture.md](04-architecture.md); under `pp` card 0 hands the
+their halves over the crossing protocol of [04-architecture.md](04-architecture.md) (peer-to-peer, or through host
+memory with `--tp-landing host`); under `pp` card 0 hands the
 residual's four streams to card 1.
 
 **Inkling 2 Mini.** A step walks 48 visits: layers 6 to 17 run three times, with a controller between passes, and the

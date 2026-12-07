@@ -394,6 +394,7 @@ struct TpLink {
   uint32_t spin_limit = 0;
   uint32_t vocab_used = 0;          // the real rows of this card's head half (its first id: rank x rows)
   const model::ModelDesc* head = nullptr;   // the MTP head's descriptor (the one-card one), or null
+  bool land_host = false;           // the landings are pinned host memory: the host route's _LH crossings
 };
 // `slot` (every tp builder): the sequence slot's state on this card, SlotBind's contract - all null binds exactly the
 // list a one-sequence TpEngine captures; set, the slot's Control, GDN states, conv ring, head Control, hh rows and KV

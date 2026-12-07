@@ -1255,8 +1255,10 @@ class Capture {
   // in bf16: the 32-row step's sends and folds were 16.0 of its 46.1 ms (8.4 GB/s over 655 KB a crossing).
   std::string tp_cross() const {
     const bool wide = kCapM > kernels::kTpMRows;
-    return kernels::tp_cross_variant(kCapM, d_.hidden, DecodeBuffers::kNormGroups, tp_s_, tp_->folded, tp_->rank,
-                                     wide ? kernels::kTpWideMRows : kernels::kTpMRows, wide && tp_->folded);
+    const std::string n = kernels::tp_cross_variant(kCapM, d_.hidden, DecodeBuffers::kNormGroups, tp_s_, tp_->folded,
+                                                    tp_->rank, wide ? kernels::kTpWideMRows : kernels::kTpMRows,
+                                                    wide && tp_->folded);
+    return tp_->land_host ? kernels::tp_land_host(n) : n;
   }
   void check_tp() {
     require(tp_ != nullptr && tp_->peer_land && tp_->land && tp_->send_ctr && tp_->fold_ctr && tp_->state &&
