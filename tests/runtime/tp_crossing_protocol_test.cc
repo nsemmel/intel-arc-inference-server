@@ -175,7 +175,8 @@ void check_layout() {
   CHECK_EQ(L.data(1), size_t(5120));
   CHECK_EQ(L.trailer(0, 0), size_t(2 * 5120));
   CHECK_EQ(L.flag_base() % 1024, size_t(0));                   // the flags start on a page of their own
-  CHECK(L.flag_base() >= L.trailer(1, 4) + 1);
+  CHECK_EQ(L.trailer(0, 1) - L.trailer(0, 0), size_t(tpp::kTrailerStride));   // one 64-byte line a stamp
+  CHECK(L.flag_base() >= L.trailer(1, 4) + tpp::kTrailerStride);
   CHECK_EQ(L.flag(0, 1) - L.flag(0, 0), size_t(tpp::kFlagStride));   // one 64-byte line a flag
   CHECK_EQ(L.total_words() % 1024, size_t(0));
   CHECK(L.total_words() >= L.flag(1, 4) + 1);

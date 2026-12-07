@@ -4,13 +4,14 @@
 //                                                    and P2P properties both ways, whether a device allocation can be
 //                                                    exported (dma-buf) and mapped by the CPU through the BAR
 //   probe_tp bar  [--card 0] (one card) [--words 16,5120,40960] [--iters 2000] [--paths dmabuf,host,shared] [--ack host,dmabuf]
+//                 [--load uncached|atomic]
 //                                                    the CPU into card memory: per path, a persistent one-work-group
 //                                                    kernel (tp_ping) waits for the CPU's row + stamp and acks; the
 //                                                    CPU times the round trip (median, p10 / p90) and its own store
 //                                                    time; the row's words checked on the card
 //   probe_tp ar   [--model qwen38|inkling] [--route all|p2p-push,p2p-pull,host-mbox,host-bar,host-read]
 //                 [--rows 1,8] [--calls N] [--rounds 5] [--execs 20] [--replays N] [--inject skip-data|skip-all]
-//                 [--inject-at N] [--cpu C] [--chunk 1024] [--s 4] [--flag plain|atomic]
+//                 [--inject-at N] [--cpu C] [--chunk 1024] [--s 4] [--flag plain|atomic] [--load uncached|atomic]
 //                 [--host-mem uncached|cached|wc] [--dev-mem cached|uncached] [--send kernel|copy]
 //                 [--spin N] [--cpu-spin N] [--barrier]
 //                                                    the all-reduce (fold-then-send) inside one replayed list per card:
@@ -159,6 +160,7 @@ struct Opts {
   bool send_copy = false;
   bool barrier = false;        // a zeCommandListAppendBarrier after every tp_send (and its copies)
   uint32_t flag_mode = 1;      // 0: system-scope atomic store; 1: plain store + release fence (probe_tp.cl tp_publish)
+  uint32_t load_mode = 1;      // a waiting card's loads of another agent's words: 0 atomic, 1 uncached (EXT_LOAD)
   std::string inject = "none";
   uint32_t inject_at = 0;
   int cpu = -1;
@@ -372,8 +374,9 @@ int run_bar(const Opts& o) {
   constexpr uint32_t kPeriod = 64;   // tp_ping checks words against tp_gen_bits(i % 64, 0, e)
   const uint32_t warm = 100;
   int failures = 0;
-  std::printf("## bar - visible card %u (%s), %u iterations (+%u warm-up) a cell, ack flag %s\n\n", o.card,
-              ctx.name().c_str(), o.iters, warm, o.flag_mode ? "plain" : "atomic");
+  std::printf("## bar - visible card %u (%s), %u iterations (+%u warm-up) a cell, ack flag %s, card loads %s\n\n",
+              o.card, ctx.name().c_str(), o.iters, warm, o.flag_mode ? "plain" : "atomic",
+              o.load_mode ? "uncached" : "atomic");
   std::printf("| CPU writes into | card acks into | row | RTT median us | p10 | p90 | CPU store us (median) | "
               "card errors |\n|---|---|---|---|---|---|---|---|\n");
   for (const std::string& path : o.paths)
@@ -400,6 +403,7 @@ int run_bar(const Opts& o) {
         kping.arg(5, total);
         kping.arg(6, o.spin_limit);
         kping.arg(7, o.flag_mode);
+        kping.arg(8, o.load_mode);
         l0::CmdList list = l0::CmdList::regular(ctx);
         list.launch(kping, 1);
         list.close();
@@ -412,7 +416,8 @@ int run_bar(const Opts& o) {
           const uint32_t slot = i & 1u;
           const auto t0 = Clock::now();
           std::memcpy(lw + L.data(slot), rows[i % kPeriod].data(), size_t(words) * 4);
-          __atomic_store_n(lw + L.trailer(slot, 0), i, __ATOMIC_RELAXED);
+          for (uint32_t w = 0; w < tpp::kTrailerStride; ++w)   // the stamp as a whole line
+            __atomic_store_n(lw + L.trailer(slot, 0) + w, i, __ATOMIC_RELAXED);
           cpu_store_fence();
           const double ts = us_since(t0);
           __atomic_store_n(lw + L.flag(slot, 0), i, __ATOMIC_RELEASE);
@@ -506,6 +511,7 @@ struct ArSetup {
   void* src[2] = {nullptr, nullptr};      // tp_wait's source per card
   uint32_t* cpu_dst[2] = {nullptr, nullptr};
   uint32_t cpu_ndst = 0;
+  bool cpu_readback = false;   // host-bar: the CPU writes card memory through the BAR (tp_protocol.h send_chunk)
   bool cpu = false, take = false;
   std::string err;
 };
@@ -586,6 +592,7 @@ std::unique_ptr<ArSetup> make_ar(Card (&c)[2], tpp::Route r, uint32_t words, con
         a->cpu_dst[i] = static_cast<uint32_t*>(a->bar[i]->cpu);
       }
       a->cpu_ndst = 2;
+      a->cpu_readback = true;
       a->cpu = a->take = true;
       break;
     case tpp::Route::HostRead:
@@ -676,6 +683,7 @@ Lists build_lists(Card& card, ArSetup& a, int rank, uint32_t calls, const Opts& 
     k.arg(13, uint32_t(a.take ? 1 : 0));
     k.arg(14, o.spin_limit);
     k.arg(15, uint32_t(check ? 1 : 0));
+    k.arg(16, o.load_mode);
   };
   bind_send(*l.send, 1, *s.sctr);
   bind_wait(*l.wait, 1, *s.wctr, *s.state, *s.hash);
@@ -692,7 +700,7 @@ Lists build_lists(Card& card, ArSetup& a, int rank, uint32_t calls, const Opts& 
       uint8_t* st = static_cast<uint8_t*>(a.stage[rank]->ptr());
       uint8_t* mb = static_cast<uint8_t*>(a.dst[rank]);
       l.cross->copy(mb + L.data(slot) * 4, st + L.data(slot) * 4, size_t(L.words) * 4);
-      l.cross->copy(mb + L.trailer(slot, 0) * 4, st + L.trailer(slot, 0) * 4, size_t(G) * 4);
+      l.cross->copy(mb + L.trailer(slot, 0) * 4, st + L.trailer(slot, 0) * 4, size_t(G) * tpp::kTrailerStride * 4);
       l.cross->copy(mb + L.flag(slot, 0) * 4, st + L.flag(slot, 0) * 4, size_t(G) * tpp::kFlagStride * 4);
     }
     if (o.barrier) l.cross->barrier_signal(nullptr);   // --barrier: a list barrier after the send (both lists)
@@ -745,7 +753,7 @@ void cpu_sum_loop(ArSetup& a, uint64_t calls, uint32_t spin, int core, CpuRun& o
     }
     for (uint32_t j = 0; j < L.chunks(); ++j)
       tpp::cpu_sum_chunk(mb0, mb1, a.cpu_dst, a.cpu_ndst, L, j, ctr[j], spin, out.state, scratch.data(),
-                         cpu_store_fence);
+                         cpu_store_fence, a.cpu_readback);
     const auto t3 = Clock::now();
     if (s0 && s1) {
       out.wait_first.push_back(std::chrono::duration<double, std::micro>(t1 - prev).count());
@@ -827,8 +835,9 @@ int run_ar(const Opts& o) {
   const bool check = o.replays > 0 || inj != tpp::kInjNone;
   int failures = 0;
   std::printf("## ar - %s, %u calls a list (the model's all-reduces a token: %u), %u B a row, chunk %u words, S %u, "
-              "flag %s, host memory %s, P2P buffers %s, send %s%s\n\n",
+              "flag %s, loads %s, host memory %s, P2P buffers %s, send %s%s\n\n",
               name.c_str(), calls, sh.calls, sh.row_bytes, o.chunk, o.S, o.flag_mode ? "plain" : "atomic",
+              o.load_mode ? "uncached" : "atomic",
               o.host_mem.c_str(), o.dev_mem.c_str(), o.send_copy ? "copy" : "kernel", o.barrier ? ", barrier" : "");
   if (check)
     std::printf("| route | rows | lists replayed | calls checked | card 0 | card 1 | CPU | hashes equal | verdict |\n"
@@ -1128,6 +1137,12 @@ Opts parse(int argc, char** argv) {
       if (v == "atomic") o.flag_mode = 0;
       else if (v == "plain") o.flag_mode = 1;
       else die("--flag " + v + " (atomic|plain)");
+    }
+    else if (a == "--load") {
+      const std::string v = val();
+      if (v == "atomic") o.load_mode = 0;
+      else if (v == "uncached") o.load_mode = 1;
+      else die("--load " + v + " (uncached|atomic)");
     }
     else die("unknown option " + a);
   }

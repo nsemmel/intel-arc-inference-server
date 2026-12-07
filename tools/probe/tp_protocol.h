@@ -2,7 +2,8 @@
 // the TP all-reduce's crossing protocol, as host code over 32-bit words - the mirror of
 // tools/probe/probe_tp.cl's tp_send / tp_wait (line for line) and the CPU-sum step probe_tp's host thread runs for
 // routes (H) host-bar and (H') host-read. tests/runtime/tp_crossing_protocol_test.cc runs it on host threads (two
-// "cards" and the CPU); probe_tp uses cpu_sum_chunk itself on the GPU machine, with an sfence for the write-combined BAR.
+// "cards" and the CPU); probe_tp uses cpu_sum_chunk itself on the GPU machine, with an sfence for the write-combined
+// BAR and, where the CPU writes card memory through the BAR (host-bar), a read-back of every line before the flag.
 // A change to one side is a change to both: probe_tp.cl's header points here.
 //
 // The message: one call's fp32 rows (M x hidden words), cut into `chunk`-word chunks, one work-group each. Every
@@ -11,17 +12,19 @@
 // reader wrote after finishing call n - 1). Per slot and chunk: the data, a trailer stamp written WITH the data, and
 // a flag on its own 64-byte line, all flags on a page of their own:
 //
-//   [slot 0 data | slot 1 data | trailers [2][G] | pad to 4 KiB | flags [2][G] x 16 words | pad to 4 KiB]
+//   [slot 0 data | slot 1 data | trailers [2][G] x 16 words | pad to 4 KiB | flags [2][G] x 16 words | pad to 4 KiB]
 //
 // Per chunk j at call n (n = 1, 2, ... from a counter the kernel owns, one per work-group, so replays with frozen
 // arguments progress):
-//   send:  data stores, trailer[slot][j] = n, a system-scope release fence, flag[slot][j] = n (release store);
+//   send:  data stores, the stamp line trailer[slot][j] (n in all 16 words), a system-scope release fence,
+//          flag[slot][j] = n (release store);
 //   wait:  spin (bounded) on flag[slot][j] == n with acquire loads; trailer[slot][j] must be n, else the flag came
 //          without its data - STALE (the "silent hand-off" failure); the data read with
 //          system-scope loads; the first failure recorded in state, the list allowed to finish.
 // The cross-card add is in ONE fixed order on every route: card 0's word + card 1's (combine). Routes (H) / (H'):
 // the CPU waits on both mailboxes, adds in that order, and sends the sum on with the same send; a failure it saw
 // is forwarded POISONED (trailer = n | kPoison) so the cards catch it too, never consume it.
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -37,6 +40,9 @@ enum : uint32_t { kInjNone = 0, kInjSkipData = 1, kInjSkipAll = 2 };
 enum : uint32_t { kStatus = 0, kFlag = 1, kStamp = 2, kWant = 3, kChunk = 4, kStateWords = 8 };
 constexpr uint32_t kSlots = 2;
 constexpr uint32_t kFlagStride = 16;   // words: one 64-byte line a flag
+// words: one 64-byte line a stamp, written whole (the call in every word), as src/runtime/tp_protocol.h does: a packed
+// 4-byte trailer can reach the reader after its flag (flag n, trailer n - 2).
+constexpr uint32_t kTrailerStride = 16;
 constexpr uint32_t kPageWords = 1024;  // 4 KiB
 constexpr uint32_t kPoison = 0x80000000u;
 
@@ -64,8 +70,12 @@ struct Layout {
   uint32_t chunk = 0;   // words a chunk (one work-group)
   uint32_t chunks() const { return words / chunk; }
   size_t data(uint32_t slot) const { return size_t(slot) * words; }
-  size_t trailer(uint32_t slot, uint32_t j) const { return size_t(kSlots) * words + size_t(slot) * chunks() + j; }
-  size_t flag_base() const { return round_up(size_t(kSlots) * words + size_t(kSlots) * chunks(), kPageWords); }
+  size_t trailer(uint32_t slot, uint32_t j) const {
+    return size_t(kSlots) * words + (size_t(slot) * chunks() + j) * kTrailerStride;
+  }
+  size_t flag_base() const {
+    return round_up(size_t(kSlots) * words + size_t(kSlots) * chunks() * kTrailerStride, kPageWords);
+  }
   size_t flag(uint32_t slot, uint32_t j) const {
     return flag_base() + (size_t(slot) * chunks() + j) * kFlagStride;
   }
@@ -132,9 +142,14 @@ inline void store_rlx(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC
 // tp_send for one chunk: `src` is chunk j's `chunk` words; `ctr` the chunk's counter.
 // `fence` orders the data and trailer before the flag (the kernel's system-scope release fence; on the CPU into a
 // write-combined BAR mapping it must be an sfence).
+// `readback`: for a CPU writing card memory through the BAR. After the fence, read back every 64-byte line the call
+// wrote, the data's and the stamp's, before the flag. The fence alone is not enough there: the card's own loads can
+// see a later posted write before an earlier one, and a read of one line does not make the other lines visible. On a
+// mapping without write combining (an Ampere Altra kernel with its erratum-82288 workaround maps the BAR as Device
+// memory) every CPU store reaches the card as a partial-line write.
 template <class Fence>
 void send_chunk(uint32_t* buf, const Layout& L, uint32_t j, uint32_t& ctr, const uint32_t* src, uint32_t inject,
-                Fence&& fence, uint32_t trailer_or = 0u) {
+                Fence&& fence, uint32_t trailer_or = 0u, bool readback = false) {
   const uint32_t n = ctr + 1u;
   const uint32_t slot = slot_of(n);
   ctr = n;
@@ -142,9 +157,15 @@ void send_chunk(uint32_t* buf, const Layout& L, uint32_t j, uint32_t& ctr, const
   if (inject != kInjSkipData) {
     uint32_t* d = buf + L.data(slot) + size_t(j) * L.chunk;
     for (uint32_t i = 0; i < L.chunk; ++i) store_rlx(d + i, src[i]);
-    store_rlx(buf + L.trailer(slot, j), n | trailer_or);
+    for (uint32_t w = 0; w < kTrailerStride; ++w) store_rlx(buf + L.trailer(slot, j) + w, n | trailer_or);
   }
   fence();
+  if (readback && inject != kInjSkipData) {
+    const uint32_t* d = buf + L.data(slot) + size_t(j) * L.chunk;
+    for (uint32_t i = 0; i < L.chunk; i += kTrailerStride)
+      (void)load_acq(d + std::min(i + kTrailerStride, L.chunk) - 1);
+    (void)load_acq(buf + L.trailer(slot, j) + kTrailerStride - 1);
+  }
   store_rel(buf + L.flag(slot, j), n);
 }
 
@@ -180,7 +201,7 @@ inline uint32_t wait_chunk(const uint32_t* buf, const Layout& L, uint32_t j, uin
 template <class Fence>
 uint32_t cpu_sum_chunk(const uint32_t* mbox0, const uint32_t* mbox1, uint32_t* const* dsts, uint32_t ndst,
                        const Layout& L, uint32_t j, uint32_t& ctr, uint32_t spin_limit, uint32_t* state,
-                       uint32_t* scratch, Fence&& fence) {
+                       uint32_t* scratch, Fence&& fence, bool readback = false) {
   const uint32_t want = ctr + 1u;
   const uint32_t slot = slot_of(want);
   const uint32_t* in[2] = {mbox0, mbox1};
@@ -206,7 +227,7 @@ uint32_t cpu_sum_chunk(const uint32_t* mbox0, const uint32_t* mbox1, uint32_t* c
     scratch[i] = float_bits(bits_to_float(load_rlx(a + i)) + bits_to_float(load_rlx(b + i)));
   for (uint32_t d = 0; d < ndst; ++d) {
     uint32_t c = ctr;
-    send_chunk(dsts[d], L, j, c, scratch, kInjNone, fence, status == kOk ? 0u : kPoison);
+    send_chunk(dsts[d], L, j, c, scratch, kInjNone, fence, status == kOk ? 0u : kPoison, readback);
   }
   ctr = want;
   return status;

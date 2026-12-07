@@ -5,10 +5,11 @@
 //   tp_send   one work-group a chunk of the message (M x hidden fp32 words): folds the card's S split-K slices in
 //             slice order, adds the call's term tp_gen(n, rank, e) (so every call's row differs and the host can
 //             recompute it), keeps the folded row in `own` and - unless this is the control list (cross == 0) -
-//             writes it, the trailer stamp, a system-scope release fence and the flag into `dst`: the PEER's landing
+//             writes it, the stamp line, a system-scope release fence and the flag into `dst`: the PEER's landing
 //             (p2p-push), the card's own exposed buffer (p2p-pull), or a pinned host mailbox (host-*).
-//   tp_wait   one work-group a chunk: lane 0 spins (bounded) on the flag in `src` with system-scope acquire loads,
-//             checks the trailer, records the first failure; every lane reads the data with system-scope loads and
+//   tp_wait   one work-group a chunk: lane 0 spins (bounded) on the flag in `src` (load_mode: uncached LSC loads by
+//             default, system-scope acquire loads with --load atomic), checks the stamp, records the first failure;
+//             every lane reads the data with the same kind of load and
 //             writes out = own + peer in the fixed order (card 0's word, then card 1's) - or out = the sum itself
 //             when the CPU summed (host-bar / host-read, take == 1). The control list (cross == 0) skips the wait and
 //             adds own to itself, so the two lists differ only by the crossing. With `check`, every output word is
@@ -20,8 +21,8 @@
 //             tp_gen_bits(i % 64, 0, e) (the CPU writes a precomputed row; the trailer catches staleness).
 //
 // Both P2P rules: the landing buffers are allocations of their own holding nothing the reading card
-// writes, the flags on a page of their own; everything another agent wrote (flag, trailer AND data) is read with
-// system-scope atomics. Counters live in device memory, one per work-group, advanced by the kernels: a replayed
+// writes, the flags on a page of their own; everything another agent wrote (flag, stamp AND data) is read with
+// EXT_LOAD (load_mode, below). Counters live in device memory, one per work-group, advanced by the kernels: a replayed
 // list with frozen arguments progresses. Every spin is bounded; a failure is recorded, the list finishes, the host
 // reads `state` after the fence.
 //
@@ -31,10 +32,24 @@
 #define WG 256
 #define SLOTS 2u
 #define FLAG_STRIDE 16u
+#define TRAILER_STRIDE 16u   // tp_protocol.h kTrailerStride: a stamp is a whole 64-byte line
 #define POISON 0x80000000u
 
 #define SYS_LOAD(p, order) \
   atomic_load_explicit((volatile __global atomic_uint*)(p), order, memory_scope_all_svm_devices)
+// A word another agent wrote (the CPU into host memory or through the BAR, or the peer card), read by the waiting
+// card. load_mode 0: a system-scope atomic load. On Xe2 that is an atomic_or in the L3, and host memory is L3-cached
+// and only snooped on a miss, so once a polled line is in the L3 a later store by the CPU (or one that reached VRAM
+// through the BAR) is never seen. load_mode 1: an LSC load with side effects, L1 and L3 uncached - every load goes to
+// memory (host memory: a snooped PCIe read). Mode 1 ignores `order`: the barrier and acquire fence after the poll
+// order the data reads behind it.
+// IGC's internal builtin and its cache-control values, declared by hand: not an OpenCL extension, so an IGC update
+// can rename or renumber them.
+enum LSC_LDCC { LSC_LDCC_DEFAULT = 0, LSC_LDCC_L1UC_L3UC = 1 };
+uint __builtin_IB_lsc_load_se_global_uint(const __global uint* base, int immElemOff, enum LSC_LDCC cacheOpt);
+#define EXT_LOAD(p, order, mode)                                                                \
+  ((mode) != 0u ? __builtin_IB_lsc_load_se_global_uint((const __global uint*)(p), 0, LSC_LDCC_L1UC_L3UC) \
+                : SYS_LOAD(p, order))
 #define SYS_STORE(p, v, order) \
   atomic_store_explicit((volatile __global atomic_uint*)(p), (v), order, memory_scope_all_svm_devices)
 
@@ -65,9 +80,11 @@ inline uint tp_mix(uint bits, uint e) {
   h ^= h >> 16;
   return h;
 }
-// tp_protocol::Layout: data(slot) = slot x words; trailer(slot, j) = 2 x words + slot x G + j;
+// tp_protocol::Layout: data(slot) = slot x words; trailer(slot, j) = 2 x words + (slot x G + j) x 16;
 // flag(slot, j) = flag_base + (slot x G + j) x 16 (flag_base from the host's Layout, a kernel argument).
-inline uint tp_trailer(uint words, uint G, uint slot, uint j) { return SLOTS * words + slot * G + j; }
+inline uint tp_trailer(uint words, uint G, uint slot, uint j) {
+  return SLOTS * words + (slot * G + j) * TRAILER_STRIDE;
+}
 inline uint tp_flag(uint flag_base, uint G, uint slot, uint j) { return flag_base + (slot * G + j) * FLAG_STRIDE; }
 
 // Publishing a flag (after the data's release fence). flag_mode 0: a system-scope atomic release store - seen by the
@@ -115,10 +132,8 @@ void tp_send(__global const float* P, __global float* own, __global uint* dst, _
     own[e] = v;
     if (write) d[e] = as_uint(v);
   }
-  if (lid == 0) {
-    ctr[j] = n;
-    if (write) dst[tp_trailer(words, G, slot, j)] = n;
-  }
+  if (lid == 0) ctr[j] = n;
+  if (write && lid < TRAILER_STRIDE) dst[tp_trailer(words, G, slot, j) + lid] = n;   // the stamp as a whole line
   if (cross == 0u || inj == 2u) return;   // the control list, or a dropped write (no flag): uniform per group
   atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
   barrier(CLK_GLOBAL_MEM_FENCE);
@@ -129,7 +144,7 @@ __kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
 void tp_wait(__global const uint* src, __global const float* own, __global float* out, __global uint* ctr,
              __global uint* state, __global uint* hash, __global const float* P,
              uint words, uint chunk, uint S, uint flag_base, uint rank, uint cross, uint take,
-             uint spin_limit, uint check) {
+             uint spin_limit, uint check, uint load_mode) {
   const uint lid = get_local_id(0);
   const uint j = get_group_id(0);
   const uint G = words / chunk;
@@ -143,9 +158,9 @@ void tp_wait(__global const uint* src, __global const float* own, __global float
       const uint slot = want & 1u;
       uint got = 0u, k = 0u;
       do {
-        got = SYS_LOAD(src + tp_flag(flag_base, G, slot, j), memory_order_acquire);
+        got = EXT_LOAD(src + tp_flag(flag_base, G, slot, j), memory_order_acquire, load_mode);
       } while (got != want && ++k < spin_limit);
-      const uint stamp = SYS_LOAD(src + tp_trailer(words, G, slot, j), memory_order_acquire);
+      const uint stamp = EXT_LOAD(src + tp_trailer(words, G, slot, j), memory_order_acquire, load_mode);
       const uint status = got != want ? 1u : (stamp != want ? 2u : 0u);
       if (status != 0u) tp_record(state, status, got, stamp, want, j);
     }
@@ -163,7 +178,7 @@ void tp_wait(__global const uint* src, __global const float* own, __global float
     if (cross == 0u) {
       r = tp_combine(o, o, rank);
     } else {
-      const float peer = as_float(SYS_LOAD(d + e, memory_order_relaxed));
+      const float peer = as_float(EXT_LOAD(d + e, memory_order_relaxed, load_mode));
       r = take != 0u ? peer : tp_combine(o, peer, rank);
     }
     out[e] = r;
@@ -184,11 +199,11 @@ void tp_wait(__global const uint* src, __global const float* own, __global float
   if (bad != 0u) atomic_add((volatile __global uint*)(state + 6), bad);
 }
 
-// The BAR / host round trip. land: a single-chunk tp_protocol::Layout of `words` words (trailer at 2 x words + slot,
-// flag at flag_base + slot x 16). ack: one word the CPU spins on.
+// The BAR / host round trip. land: a single-chunk tp_protocol::Layout of `words` words (trailer line at
+// 2 x words + slot x 16, flag at flag_base + slot x 16). ack: one word the CPU spins on.
 __kernel __attribute__((reqd_work_group_size(WG, 1, 1)))
 void tp_ping(__global const uint* land, __global uint* ack, __global uint* state,
-             uint words, uint flag_base, uint iters, uint spin_limit, uint flag_mode) {
+             uint words, uint flag_base, uint iters, uint spin_limit, uint flag_mode, uint load_mode) {
   const uint lid = get_local_id(0);
   __local uint s_ok;
   for (uint i = 1u; i <= iters; ++i) {
@@ -196,9 +211,9 @@ void tp_ping(__global const uint* land, __global uint* ack, __global uint* state
     if (lid == 0) {
       uint got = 0u, k = 0u;
       do {
-        got = SYS_LOAD(land + flag_base + slot * FLAG_STRIDE, memory_order_acquire);
+        got = EXT_LOAD(land + flag_base + slot * FLAG_STRIDE, memory_order_acquire, load_mode);
       } while (got != i && ++k < spin_limit);
-      const uint stamp = SYS_LOAD(land + SLOTS * words + slot, memory_order_acquire);
+      const uint stamp = EXT_LOAD(land + tp_trailer(words, 1u, slot, 0u), memory_order_acquire, load_mode);
       const uint status = got != i ? 1u : (stamp != i ? 2u : 0u);
       if (status != 0u) tp_record(state, status, got, stamp, i, 0u);
       s_ok = status;
@@ -208,7 +223,8 @@ void tp_ping(__global const uint* land, __global uint* ack, __global uint* state
     const uint status = s_ok;
     uint bad = 0u;
     for (uint e = lid; e < words; e += WG)
-      if (SYS_LOAD(land + slot * words + e, memory_order_relaxed) != tp_gen_bits(i & 63u, 0u, e)) ++bad;
+      if (EXT_LOAD(land + slot * words + e, memory_order_relaxed, load_mode) != tp_gen_bits(i & 63u, 0u, e))
+        ++bad;
     if (bad != 0u) atomic_add((volatile __global uint*)(state + 6), bad);
     barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
     if (status == 1u) return;   // the CPU is gone: stop rather than spin every remaining iteration
