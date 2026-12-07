@@ -1150,6 +1150,22 @@ inline std::string tp_wide_moe_cross_variant(unsigned rank, unsigned M = kWideRo
 }
 // (bf16 KV names: kv8_variants gives the int8 KV twins.)
 // `sh`: the model's shape set (the card's widths are half its heads, expert width and vocabulary).
+// The host route (two cards without peer access, tp_wire.h TP_LAND_HOST): a binary that reads a TP landing - a
+// tp_cross sum, or the per-row MoE binary that holds q4_moe_finish (not the union or CPU-route sends) - is bound as
+// its _LH twin (kernels::tp_land_host). CMakeLists.txt's q4_tp_kernel builds a twin by the same rule.
+inline bool tp_reads_landing(const std::string& n) {
+  if (n.starts_with("tp_cross_")) return n.find("_sum") != std::string::npos;
+  if (!n.starts_with("q4_moe_M")) return false;
+  const size_t at = n.rfind("_TP_R");
+  return at != std::string::npos && at + 6 == n.size() && (n.back() == '0' || n.back() == '1');
+}
+// `v` with each landing reader replaced by its _LH twin (land_host), else `v`.
+inline std::vector<std::string> tp_landing_twins(std::vector<std::string> v, bool land_host) {
+  if (land_host)
+    for (std::string& n : v)
+      if (tp_reads_landing(n)) n = kernels::tp_land_host(n);
+  return v;
+}
 inline std::vector<std::string> tp_wide_variants(const model::Qwen4ExpDesc& card, unsigned rank, bool table,
                                                  unsigned M = kWideRows, const Q4Shapes& sh = kFlashNext) {
   std::vector<std::string> v = {
