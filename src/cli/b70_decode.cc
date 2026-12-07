@@ -142,8 +142,8 @@ struct Flags {
   std::string tp_landing = "peer";
   [[=Help("peer|host", "--parallel pp: where the hand-off lands. peer (the default): device 1's\n"
                        "VRAM, which needs peer access from device 0; host: pinned host memory,\n"
-                       "two copies a crossing, for cards without peer access (Qwen3.8, the\n"
-                       "Qwen4 family).")]]
+                       "two copies a crossing, for cards without peer access (every model but\n"
+                       "Kolibri-1).")]]
   std::string pp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N); an override, it implies pp.")]] Arg<std::string> pipeline_split{"auto"};
   [[=Help("N|auto", "Kolibri-1 / Qwen3.8-Flash-Next: load only the first N layers\n"
@@ -976,7 +976,7 @@ int run_inkling(const std::string& path, const Flags& f) {
       std::print(stderr, "{}\n", runtime::format_memory(("Inkling tp, card " + std::to_string(i)).c_str(),
                                                          split->memory(i), i ? ctx1->memory_bytes() : card));
   } else if (pp) {
-    two.emplace(ctx, *ctx1, checkpoint, length.value, draft, planned_chunk, kv8, int8_pass);
+    two.emplace(ctx, *ctx1, checkpoint, length.value, draft, planned_chunk, kv8, int8_pass, f.pp_landing == "host");
     for (uint32_t i = 0; i < 2; ++i)
       std::print(stderr, "{}\n", runtime::format_memory(("Inkling pp, card " + std::to_string(i)).c_str(),
                                                          two->memory(i), i ? ctx1->memory_bytes() : card));
@@ -1205,9 +1205,8 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--pp-landing expects peer or host, got '" + f.pp_landing + "'");
   if (f.pp_landing == "host" && f.parallel != "pp")
     throw std::runtime_error("--pp-landing host belongs to --parallel pp");
-  if (f.pp_landing == "host" && (inkling || cli::kolibri::is_kolibri(path)))
-    throw std::runtime_error("--pp-landing host: Qwen3.8 and the Qwen4 family's pipelines cross through host memory; "
-                             "this model's pp needs peer access (or run --parallel tp --tp-landing host)");
+  if (f.pp_landing == "host" && cli::kolibri::is_kolibri(path))
+    throw std::runtime_error("--pp-landing host: Kolibri-1's pipeline has no host route; it needs peer access");
   cli::allow_pair_without_peer = f.tp_landing == "host" || f.pp_landing == "host";
   if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
   if (f.pp_landing == "host")

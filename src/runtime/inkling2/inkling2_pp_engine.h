@@ -41,9 +41,12 @@ namespace runtime::inkling2 {
 // waiting list, throws and marks the engine until reset().
 class PpEngine {
  public:
-  // card1 is a view of card0's context (l0::Context(card0, 1)); throws when card 0 cannot write card 1's memory.
+  // card1 is a view of card0's context (l0::Context(card0, 1)); throws when card 0 cannot write card 1's memory,
+  // unless `host_landing`: the host route, for cards without peer access - card 1's two landings (decode's and the
+  // prompt pass's) in pinned host memory, so each crossing is card 0's copy into host memory and card 1's copy out,
+  // after the same events.
   PpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len,
-           bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false,
+           bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false, bool host_landing = false,
            uint32_t timeout_ms = 30000, uint32_t prefill_timeout_ms = 120000)
       pre(prefill_rows <= kPrefillRows)
       pre(!int8_pass || kv8);

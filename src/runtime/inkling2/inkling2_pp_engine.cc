@@ -14,17 +14,19 @@ using D = model::Inkling2Desc;
 }  // namespace
 
 PpEngine::PpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint,
-                   uint32_t max_len, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass, uint32_t timeout_ms,
-                   uint32_t prefill_timeout_ms)
+                   uint32_t max_len, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass, bool host_landing,
+                   uint32_t timeout_ms, uint32_t prefill_timeout_ms)
     : prefill_rows_(prefill_rows), timeout_ns_(uint64_t(timeout_ms) * 1000000),
       prefill_timeout_ns_(uint64_t(prefill_timeout_ms) * 1000000) {
   if (card1.handle() != card0.handle())
     throw std::invalid_argument("Inkling pp: card 1 is not a view of card 0's Level Zero context");
-  if (!card0.can_access_peer(card1))
+  if (!host_landing && !card0.can_access_peer(card1))
     throw std::runtime_error("--parallel pp: card 0 (" + card0.name() + ") cannot access card 1's memory "
                              "(zeDeviceCanAccessPeer is false), and the hand-off writes it. Peer access needs the "
-                             "P2P-capable kernel and both cards under one root complex (docs/01-hardware.md)");
-  const auto stages = pp_stages(draft);
+                             "P2P-capable kernel and both cards under one root complex (docs/01-hardware.md); "
+                             "--pp-landing host crosses through host memory instead");
+  auto stages = pp_stages(draft);
+  for (Stage& s : stages) s.host = host_landing;
   cards_[0].reset(new Engine(card0, checkpoint, max_len, false, prefill_rows, kv8, int8_pass, stages[0],
                              checkpoint.layout()));
   cards_[1].reset(new Engine(card1, checkpoint, max_len, draft, prefill_rows, kv8, int8_pass, stages[1],
@@ -52,8 +54,14 @@ PpEngine::~PpEngine() {   // never free buffers under a running list
 
 MemoryComponents PpEngine::memory(uint32_t i) const {
   const Engine& e = *cards_[i];
-  return sizes(e.desc_, e.weights_, e.max_len_, e.buffers_.weights.draft != nullptr, e.prefill_rows_, e.kv8_,
-               e.int8_pass_, e.stage_).memory();
+  const Sizes s = sizes(e.desc_, e.weights_, e.max_len_, e.buffers_.weights.draft != nullptr, e.prefill_rows_, e.kv8_,
+                        e.int8_pass_, e.stage_);
+  MemoryComponents m = s.memory();
+  if (e.stage_.host) {   // the landings are in pinned host memory
+    m.decode_state -= s.handoff.landing;
+    m.prefill_scratch -= s.handoff.prefill_landing;
+  }
+  return m;
 }
 
 void PpEngine::reset() {
