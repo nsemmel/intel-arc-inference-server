@@ -73,9 +73,6 @@ int run_tp_decode(const TpDecodeArgs& a) {
         "--parallel tp: the cards cannot access each other's memory (zeDeviceCanAccessPeer 0 -> 1 and 1 -> 0), and "
         "every crossing writes the other card's VRAM. Peer access needs the P2P-capable kernel and both cards under "
         "one root complex (docs/01-hardware.md); --tp-landing host crosses through host memory instead");
-  if (a.host_landing && a.prefill)
-    throw std::runtime_error("--tp-landing host: the prefill's crossing has no host route yet; drop --prefill / "
-                             "--prefill-length (the prompt then runs by decode replays)");
 
   // the prefill's chunk cap (2048, or 4096 when --prefill-chunk asks for more) is planned on each card.
   runtime::PrefillPath path;

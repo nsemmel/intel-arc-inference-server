@@ -145,7 +145,8 @@ with the protocol's system-scope atomic loads. The Xe2 L3 caches host memory and
 atomic load is an atomic operation in the L3, so once a polled line is in the L3 the writer's later stores never
 show. The host route's readers are therefore separate builds of the crossing kernels, `_LH` (`TP_LAND_HOST=1`,
 `src/kernels/tp_wire.h`), that read every landing word with an uncached load (L1 and L3 uncached), which reads host
-memory each time.
+memory each time. The prompt pass's crossings are copy-engine copies on the peer route; on the host route each one
+is two copies through a pinned host stage, the sender's out and the receiver's in.
 
 ## Speculative decoding
 

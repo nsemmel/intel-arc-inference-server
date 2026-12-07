@@ -128,8 +128,7 @@ struct TpOptions {
   bool prefill_timing_no_crossing = false;
   // The host route: every decode crossing lands in pinned host memory (shared by both cards) instead of the other
   // card's VRAM, read by the _LH binaries' uncached loads (kernels::tp_land_host) - for two cards that cannot access
-  // each other's memory. The prefill's crossing (copy-engine sends into the peer's VRAM) is not ported yet: with this
-  // set, prefill() throws.
+  // each other's memory. The prefill crosses in two copies through pinned host memory (tp_prefill.cc's header).
   bool host_landing = false;
 };
 

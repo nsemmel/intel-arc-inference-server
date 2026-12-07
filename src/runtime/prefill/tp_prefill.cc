@@ -25,7 +25,21 @@
 // into slot u & 1 waits (through its own fold of u + 1) for this card's send of u + 1, which this card issues after
 // its fold of u has read the slot.
 //
-// Events: one pool of [card][chunk][unit][ready | sent], reset by the host between pairs (both cards' lists drained).
+// The host route (TpOptions::host_landing, two cards without peer access) crosses in two hops, both plain copies:
+//       copy     wait ready(self, h, u); own[h] -> self's stage[h][u & 1] (pinned host memory); signal sent(self, h, u)
+//                wait sent(peer, h, u); the peer's stage[h][u & 1] -> self's land[h][u & 1]; signal pulled(self, h, u)
+// and a fold waits pulled(self, ...) where it waits sent(peer, ...) above (TpPrefill::arrived). The folds read
+// their own VRAM exactly as on the peer route. Both cards' pulls of a unit are appended after both cards' sends of
+// it, so each wait follows the signal it waits for, and each card's copy list is in order: send u, pull u, send u + 1.
+// The pull stays on the copy engine: on the compute list it stalls the other chunk's unit, which this wavefront runs
+// there meanwhile - Qwen3.8-27B, 4096 / 32768 ids: 1,772 / 1,446 t/s here, 1,573 / 1,306 with the pulls on the
+// compute list.
+// Slot reuse: the peer writes its stage slot u & 1 again at u + 2, after its fold of u + 1, which waited its pull of
+// u + 1, which waited this card's send of u + 1 - issued after this card's pull of u from that slot. This card's
+// landing slot u & 1 is written again by its pull of u + 2, after its send of u + 2, after its fold of u + 1 ran
+// (ready), and the fold of u, the slot's reader, ran before that.
+//
+// Events: one pool of [card][chunk][unit][ready | sent | pulled] (pulled: the host route's), reset by the host between pairs (both cards' lists drained).
 // Every host wait is bounded (TpOptions::timeout_ms); on a miss the host signals every event of the pair so the lists
 // drain on whatever they hold, throws by name, and the engine stays failed until reset().
 //
@@ -144,6 +158,20 @@ struct TpPfCard {
     return s.bytes() + s.lazy_bytes() + gs::buffer_bytes<l0::Mem, TpPfDeviceSizes>(*this) + (int8 ? int8->bytes() : 0);
   }
 
+  // The host route's second hop: the peer's staged half (pinned host memory) into this card's landing, on this card's
+  // copy engine after the peer's `sent`, or in order on the compute list; signals `pulled`.
+  void pull(void* dst, const void* src, size_t bytes, ze_event_handle_t sent, ze_event_handle_t pulled) {
+    if (bcs) {
+      ZE_CHECK(zeCommandListAppendMemoryCopy(bcs, dst, src, bytes, pulled, 1, &sent));
+      return;
+    }
+    cx.wait_event(sent);
+    cx.copy(dst, src, bytes);
+    cx.signal(pulled);
+  }
+  uint16_t* stage_of(uint32_t h, uint32_t slot) {
+    return stage->as<uint16_t>() + (size_t(h) * kLandSlots + slot) * s.chunk_cap() * hidden();
+  }
   // The crossing's copy, on the copy engine after `ready`, or in order on the compute list.
   void send(void* dst, const void* src, size_t bytes, ze_event_handle_t ready, ze_event_handle_t sent) {
     if (bcs) {
@@ -175,6 +203,9 @@ struct TpPfCard {
   l0::Mem ids;       // u32 [kPair][cap]
   ze_command_list_handle_t bcs = nullptr;   // the copy engine's list (null: crossings on the compute list)
   std::unique_ptr<l0::Mem> hid, hslab, hctl;   // the MTP head's (make_mtp)
+  // The host route (TpOptions::host_landing): this card's halves staged in pinned host memory for the peer to pull,
+  // bf16 [kPair][kLandSlots][cap][hidden] like `land`; null on the peer route.
+  std::unique_ptr<l0::Mem> stage;
   // with a drafter, the taps of the prompt's last window() positions, bf16 [window][taps][hidden] - row i
   // is the window's position df_from + i, copied from this card's residual (bitwise the other card's).
   std::unique_ptr<l0::Mem> df_taps;
@@ -183,12 +214,17 @@ static_assert(gs::buffers_problem<l0::Mem, TpPfCard, TpPfDeviceSizes, TpPfHostSi
               gs::buffers_problem<l0::Mem, TpPfCard, TpPfDeviceSizes, TpPfHostSizes>());
 
 struct TpPrefill {
+  // `host`: the host route, for cards without peer access: a half crosses in two copies through pinned host memory
+  // (the sender's into its stage, the receiver's into its landing). The folds read `land` on both routes.
   TpPrefill(l0::Context& d0, l0::Context& d1, const model::ModelDesc& d, uint32_t max_len, uint32_t cap,
-            uint32_t kv8_len)
+            uint32_t kv8_len, bool host = false)
       : units(2 * d.layers),
-        ev(d0, {&d0, &d1}, model::kTpSize * kPair * 2 * d.layers * 2) {
+        host(host),
+        ev(d0, {&d0, &d1}, model::kTpSize * kPair * 2 * d.layers * kEvents) {
     c[0] = std::make_unique<TpPfCard>(d0, d, max_len, cap, kv8_len);
     c[1] = std::make_unique<TpPfCard>(d1, d, max_len, cap, kv8_len);
+    if (host)
+      for (auto& k : c) k->stage = std::make_unique<l0::Mem>(k->ctx, l0::MemKind::Host, k->land.size(), 4096);
   }
   ~TpPrefill() {
     // Never destroy a list that waits on an event nobody will signal (prefill::Context's destructor waits without a
@@ -197,8 +233,30 @@ struct TpPrefill {
     for (auto& k : c)
       if (k) k->drain(ns(30000));
   }
-  uint32_t ready(uint32_t r, uint32_t h, uint32_t u) const { return ((r * kPair + h) * units + u) * 2; }
+  // per card, chunk and unit: ready (the half packed), sent (copied out), pulled (host route: in this card's landing)
+  static constexpr uint32_t kEvents = 3;
+  uint32_t ready(uint32_t r, uint32_t h, uint32_t u) const { return ((r * kPair + h) * units + u) * kEvents; }
   uint32_t sent(uint32_t r, uint32_t h, uint32_t u) const { return ready(r, h, u) + 1; }
+  uint32_t pulled(uint32_t r, uint32_t h, uint32_t u) const { return ready(r, h, u) + 2; }
+  // The event card r's fold of unit u waits on for the peer's half to be in r's landing.
+  uint32_t arrived(uint32_t r, uint32_t h, uint32_t u) const { return host ? pulled(r, h, u) : sent(1 - r, h, u); }
+  // Card r's half of chunk h, unit u, `bytes` from `at` elements into the chunk: to the peer's landing (peer route),
+  // or into r's stage (host route). The walk calls it for card 0, then card 1; on the host route card 1's call then
+  // appends both cards' pulls of the peer's staged half into their own landings, after both sends (the header).
+  void cross(uint32_t r, uint32_t h, uint32_t u, size_t at, size_t bytes) {
+    TpPfCard& k = *c[r];
+    TpPfCard& peer = *c[1 - r];
+    const uint32_t slot = u & 1u;
+    if (!host) {
+      k.send(peer.land_of(h, slot) + at, k.own_b_of(h) + at, bytes, ev.handle(ready(r, h, u)), ev.handle(sent(r, h, u)));
+      return;
+    }
+    k.send(k.stage_of(h, slot) + at, k.own_b_of(h) + at, bytes, ev.handle(ready(r, h, u)), ev.handle(sent(r, h, u)));
+    if (r == 0) return;
+    for (uint32_t q = 0; q < model::kTpSize; ++q)
+      c[q]->pull(c[q]->land_of(h, slot) + at, c[1 - q]->stage_of(h, slot) + at, bytes, ev.handle(sent(1 - q, h, u)),
+                 ev.handle(pulled(q, h, u)));
+  }
   void reset_events() {
     for (uint32_t i = 0; i < ev.size(); ++i) ev.host_reset(i);
   }
@@ -213,6 +271,7 @@ struct TpPrefill {
   bool overlaps() const { return c[0]->bcs && c[1]->bcs; }
 
   uint32_t units;
+  bool host;
   l0::SyncEventPool ev;
   bool in_flight = false;
   // Declared last, destroyed first: the lists go before the events they name.
@@ -252,9 +311,6 @@ bool TpEngine::prefill_overlaps() const { return pf_ && pf_->overlaps(); }
 
 void TpEngine::prepare_prefill() {
   if (pf_) return;
-  if (opt_.host_landing)
-    throw std::runtime_error("--parallel tp --prefill: the prefill's crossing (copy-engine sends into the other "
-                             "card's VRAM) has no host route yet; run the prompt by decode replays (no --prefill)");
   if (prefill::profile_enabled())
     throw std::runtime_error("--parallel tp --prefill: B70_PREFILL_PROFILE's per-phase waits would stall one card on "
                              "a crossing the other card's list has not been given yet; profile one card instead");
@@ -263,7 +319,8 @@ void TpEngine::prepare_prefill() {
   const model::ModelDesc& d = *cd(0).model.desc;
   check_prefill_chunk_cap(d, pf_cap_);
   pf_ = std::unique_ptr<TpPrefill, void (*)(TpPrefill*)>(
-      new TpPrefill(cd(0).ctx, cd(1).ctx, d, max_len_, pf_cap_, slots() > 1 ? seqs_[0].len : 0), &destroy_tp_prefill);
+      new TpPrefill(cd(0).ctx, cd(1).ctx, d, max_len_, pf_cap_, slots() > 1 ? seqs_[0].len : 0, opt_.host_landing),
+      &destroy_tp_prefill);
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     TpPfCard& k = *pf_->c[r];
     if (kv_ == KvCache::Int8) k.s.kv8_raw_buffer();   // widening scratch, at the card's 2 kv heads
@@ -420,7 +477,6 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       for (uint32_t h = 0; h < n_ch; ++h)
         for (uint32_t r = 0; r < model::kTpSize; ++r) {
           TpPfCard& k = *p.c[r];
-          TpPfCard& peer = *p.c[1 - r];
           Card& card = cd(r);
           const uint32_t C = pp.rows[h];
           prefill::TpUnitIo io;
@@ -431,7 +487,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
           if (u > 0) {
             // The previous unit's halves: this card's copy has read own[h], the peer's has filled land[h].
             if (cross) {
-              k.cx.wait_event(p.ev.handle(p.sent(1 - r, h, u - 1)));
+              k.cx.wait_event(p.ev.handle(p.arrived(r, h, u - 1)));
               k.cx.wait_event(p.ev.handle(p.sent(r, h, u - 1)));
             }
             const uint16_t* mine = k.own_b_of(h);
@@ -455,15 +511,13 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
           if (u + 1 < U || mtp_) {   // with the head the last unit's every row crosses too
             prefill::tp_pack(k.cx, k.kc, k.s, k.own_of(h), k.own_b_of(h), C);
             if (cross)
-              k.send(peer.land_of(h, u & 1u), k.own_b_of(h), size_t(C) * row, p.ev.handle(p.ready(r, h, u)),
-                     p.ev.handle(p.sent(r, h, u)));
+              p.cross(r, h, u, 0, size_t(C) * row);
           } else if (last_pair && h == last_h) {
             // The last unit: only the head's row crosses.
             const size_t at = size_t(C - 1) * d.hidden;
             prefill::tp_pack(k.cx, k.kc, k.s, k.own_of(h) + at, k.own_b_of(h) + at, 1);
             if (cross)
-              k.send(peer.land_of(h, u & 1u) + at, k.own_b_of(h) + at, row, p.ev.handle(p.ready(r, h, u)),
-                     p.ev.handle(p.sent(r, h, u)));
+              p.cross(r, h, u, at, row);
           }
         }
     if (mtp_) {
@@ -474,7 +528,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
           TpPfCard& k = *p.c[r];
           Card& card = cd(r);
           if (!opt_.prefill_timing_no_crossing) {
-            k.cx.wait_event(p.ev.handle(p.sent(1 - r, h, U - 1)));
+            k.cx.wait_event(p.ev.handle(p.arrived(r, h, U - 1)));
             k.cx.wait_event(p.ev.handle(p.sent(r, h, U - 1)));
           }
           const uint32_t C = pp.rows[h], pos = pp.pos[h];
@@ -515,7 +569,7 @@ void TpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       for (uint32_t r = 0; r < model::kTpSize; ++r) {
         TpPfCard& k = *p.c[r];
         if (!opt_.prefill_timing_no_crossing) {
-          k.cx.wait_event(p.ev.handle(p.sent(1 - r, last_h, U - 1)));
+          k.cx.wait_event(p.ev.handle(p.arrived(r, last_h, U - 1)));
           k.cx.wait_event(p.ev.handle(p.sent(r, last_h, U - 1)));
         }
         const uint16_t* mine = k.own_b_of(last_h) + at;
@@ -696,7 +750,6 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
     for (uint32_t h = 0; h < n_ch; ++h)
       for (uint32_t r = 0; r < model::kTpSize; ++r) {
         TpPfCard& k = *p.c[r];
-        TpPfCard& peer = *p.c[1 - r];
         Card& card = cd(r);
         const uint32_t C = rows_of(h);
         prefill::TpUnitIo io;
@@ -706,7 +759,7 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         const bool cross = !opt_.prefill_timing_no_crossing;
         if (u > 0) {
           if (cross) {
-            k.cx.wait_event(p.ev.handle(p.sent(1 - r, h, u - 1)));
+            k.cx.wait_event(p.ev.handle(p.arrived(r, h, u - 1)));
             k.cx.wait_event(p.ev.handle(p.sent(r, h, u - 1)));
           }
           const uint16_t* mine = k.own_b_of(h);
@@ -733,14 +786,12 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         if (u + 1 < U || mtp_ || (K > 1 && ends[h])) {
           prefill::tp_pack(k.cx, k.kc, k.s, k.own_of(h), k.own_b_of(h), C);
           if (cross)
-            k.send(peer.land_of(h, u & 1u), k.own_b_of(h), size_t(C) * row, p.ev.handle(p.ready(r, h, u)),
-                   p.ev.handle(p.sent(r, h, u)));
+            p.cross(r, h, u, 0, size_t(C) * row);
         } else if (ends[h]) {   // one run: only its head row crosses (prefill()'s)
           const size_t at = size_t(C - 1) * d.hidden;
           prefill::tp_pack(k.cx, k.kc, k.s, k.own_of(h) + at, k.own_b_of(h) + at, 1);
           if (cross)
-            k.send(peer.land_of(h, u & 1u) + at, k.own_b_of(h) + at, row, p.ev.handle(p.ready(r, h, u)),
-                   p.ev.handle(p.sent(r, h, u)));
+            p.cross(r, h, u, at, row);
         }
       }
   if (mtp_) {
@@ -753,7 +804,7 @@ void TpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         TpPfCard& k = *p.c[r];
         Card& card = cd(r);
         if (!opt_.prefill_timing_no_crossing) {
-          k.cx.wait_event(p.ev.handle(p.sent(1 - r, h, U - 1)));
+          k.cx.wait_event(p.ev.handle(p.arrived(r, h, U - 1)));
           k.cx.wait_event(p.ev.handle(p.sent(r, h, U - 1)));
         }
         const uint16_t* mine = k.own_b_of(h);

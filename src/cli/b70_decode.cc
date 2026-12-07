@@ -138,8 +138,7 @@ struct Flags {
   std::string parallel = "auto";
   [[=Help("peer|host", "--parallel tp: where a crossing lands. peer (the default): the other\n"
                        "card's VRAM, which needs peer access between the cards; host: pinned\n"
-                       "host memory both cards reach, for cards without peer access (decode\n"
-                       "only so far: no --prefill).")]]
+                       "host memory both cards reach, for cards without peer access.")]]
   std::string tp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N); an override, it implies pp.")]] Arg<std::string> pipeline_split{"auto"};
   [[=Help("N|auto", "Kolibri-1 / Qwen3.8-Flash-Next: load only the first N layers\n"
