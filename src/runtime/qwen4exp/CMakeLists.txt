@@ -9,6 +9,9 @@ add_library(b70_qwen4exp_plan STATIC qwen4exp_sizes.cc)
 target_include_directories(b70_qwen4exp_plan PUBLIC ${CMAKE_SOURCE_DIR}/src)
 # the DFlash drafter's rows in the plan (runtime::dflash::sizes) beside the MTP head's.
 target_link_libraries(b70_qwen4exp_plan PUBLIC b70_qwen4exp_model b70_plan b70_dflash_plan)
+# qwen4exp_sizes.cc includes runtime/prefill/gemm_l0.h, which brings in the Level Zero headers (it makes no Level
+# Zero call): their include path, not the loader.
+target_include_directories(b70_qwen4exp_plan PRIVATE $<TARGET_PROPERTY:PkgConfig::ZE,INTERFACE_INCLUDE_DIRECTORIES>)
 
 # b70_qwen4exp_runtime - the buffers, the capture and the decode loop on one or two devices (Level
 # Zero). It links b70_runtime for pieces (runtime::PipelineLink, StageLink) and
