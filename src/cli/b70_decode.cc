@@ -140,6 +140,10 @@ struct Flags {
                        "card's VRAM, which needs peer access between the cards; host: pinned\n"
                        "host memory both cards reach, for cards without peer access.")]]
   std::string tp_landing = "peer";
+  [[=Help("peer|host", "--parallel pp: where the hand-off lands. peer (the default): device 1's\n"
+                       "VRAM, which needs peer access from device 0; host: pinned host memory,\n"
+                       "two copies a crossing, for cards without peer access (Qwen3.8).")]]
+  std::string pp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N); an override, it implies pp.")]] Arg<std::string> pipeline_split{"auto"};
   [[=Help("N|auto", "Kolibri-1 / Qwen3.8-Flash-Next: load only the first N layers\n"
                     "(development mode; Flash-Next also takes auto). Flash-Next without it loads whole: the\n"
@@ -1195,8 +1199,19 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--tp-landing expects peer or host, got '" + f.tp_landing + "'");
   if (f.tp_landing == "host" && f.parallel != "tp")
     throw std::runtime_error("--tp-landing host belongs to --parallel tp");
-  cli::allow_pair_without_peer = f.tp_landing == "host";
+  // --pp-landing, as --tp-landing (the families without a pp host route refused here, before their dispatch)
+  if (f.pp_landing != "peer" && f.pp_landing != "host")
+    throw std::runtime_error("--pp-landing expects peer or host, got '" + f.pp_landing + "'");
+  if (f.pp_landing == "host" && f.parallel != "pp")
+    throw std::runtime_error("--pp-landing host belongs to --parallel pp");
+  if (f.pp_landing == "host" &&
+      (inkling || cli::qwen4exp::is_qwen4exp(path) || cli::kolibri::is_kolibri(path)))
+    throw std::runtime_error("--pp-landing host: only Qwen3.8's pipeline crosses through host memory so far; this "
+                             "model's pp needs peer access (or run --parallel tp --tp-landing host)");
+  cli::allow_pair_without_peer = f.tp_landing == "host" || f.pp_landing == "host";
   if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
+  if (f.pp_landing == "host")
+    std::print(stderr, "pp: the hand-off crosses through pinned host memory (--pp-landing host)\n");
   if (inkling) return run_inkling(path, f);
   const std::string ids_path = f.ids;
   uint32_t n = f.n.value, depth = f.depth.value, tg = f.tg.value, steps = f.steps.value,
@@ -1537,6 +1552,7 @@ int run(int argc, char** argv) {
     pa.chunk = pp_chunk;
     pa.pf = pp_path;
     pa.mtp = mtp_on;   // --ids only (synthetic runs refused --spec mtp above)
+    pa.host_landing = f.pp_landing == "host";
     if (bench) pa.ids_first = prompt;
     pa.run_mtp = [&](runtime::PipelineEngine& e) { return generate_mtp(e, n, mtp_auto, mtp_k, lm_head); };
     return cli::run_pipeline_decode<StdoutToStderr>(pa);

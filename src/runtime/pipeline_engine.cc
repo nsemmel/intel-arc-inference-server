@@ -19,12 +19,12 @@ double ms_since(Clock::time_point t0) {
 
 // --- PipelineLink ------------------------------------------------------------------------
 
-PipelineLink::PipelineLink(l0::Context& d0, l0::Context& d1, const model::ModelDesc& d)
-    : PipelineLink(d0, d1, pp_landing_layout(d)) {}
+PipelineLink::PipelineLink(l0::Context& d0, l0::Context& d1, const model::ModelDesc& d, bool host)
+    : PipelineLink(d0, d1, pp_landing_layout(d), host) {}
 
-PipelineLink::PipelineLink(l0::Context& d0, l0::Context& d1, const PpLandingLayout& l)
+PipelineLink::PipelineLink(l0::Context& d0, l0::Context& d1, const PpLandingLayout& l, bool host)
     : layout(l),
-      landing(d1, l0::MemKind::Device, layout.total, kPpLandingAlign),
+      landing(d1, host ? l0::MemKind::Host : l0::MemKind::Device, layout.total, kPpLandingAlign),
       event(std::make_unique<l0::SyncEvent>(d0, std::vector<const l0::Context*>{&d0, &d1})) {}
 
 StageLink PipelineLink::binding() const {
@@ -35,10 +35,12 @@ StageLink PipelineLink::binding() const {
   s.resid_cap = layout.resid_bytes;
   s.sumsq_cap = layout.sumsq_bytes;
   s.event = event->handle();
+  s.tap_stage = tap_stage ? tap_stage->ptr() : nullptr;
   return s;
 }
 
 size_t PipelineLink::bytes(uint32_t device) const {
+  if (landing.kind() == l0::MemKind::Host) return 0;   // the host route: pinned host memory
   return device == 0 ? 0 : gs::buffer_bytes<l0::Mem, LinkSizes>(*this);   // device 1's
 }
 
@@ -67,12 +69,13 @@ PipelineEngine::PipelineEngine(l0::Context& d0, l0::Context& d1,
     throw std::invalid_argument("runtime::PipelineEngine: device 1 is not a view of device 0's "
                                 "Level Zero context");
   // P4: the hand-off writes device 1's memory from device 0 (the copy path's peer copy).
-  // Refused here, by name, rather than as a fault on the first token.
-  if (!d0.can_access_peer(d1))
+  // Refused here, by name, rather than as a fault on the first token. The host route crosses through host memory.
+  if (!opt.host_landing && !d0.can_access_peer(d1))
     throw std::runtime_error(
         "--parallel pp: device 0 (" + d0.name() + ") cannot access device 1's memory "
         "(zeDeviceCanAccessPeer is false), and the hand-off writes it. Peer access needs "
-        "the P2P-capable kernel and both cards under one root complex (docs/01-hardware.md)");
+        "the P2P-capable kernel and both cards under one root complex (docs/01-hardware.md); "
+        "--pp-landing host crosses through host memory instead");
   const model::ModelDesc* desc = stages[0].desc;
   if (!desc || stages[1].desc != desc)
     throw std::invalid_argument("runtime::PipelineEngine: the two stage models are not one model");
@@ -108,7 +111,9 @@ PipelineEngine::PipelineEngine(l0::Context& d0, l0::Context& d1,
                                 std::to_string(desc->layers) + ")");
   stages_[0] = std::make_unique<Stage>(d0, std::move(stages[0]), max_len, ranges[0], kv);
   stages_[1] = std::make_unique<Stage>(d1, std::move(stages[1]), max_len, ranges[1], kv);
-  link_ = std::make_unique<PipelineLink>(d0, d1, *desc);
+  link_ = std::make_unique<PipelineLink>(d0, d1, *desc, opt.host_landing);
+  if (opt.host_landing && drafter_)   // device 0's taps cross through host memory too
+    link_->tap_stage = std::make_unique<l0::Mem>(d0, l0::MemKind::Host, drafter_->taps().size());
   const StageLink binding = link_->binding();
   for (uint32_t i = 0; i < kPpDevices; ++i) {
     Stage& s = st(i);
@@ -147,7 +152,7 @@ PipelineEngine::PipelineEngine(l0::Context& d0, l0::Context& d1,
                                              pp_gdn_spec_bytes(*desc, s.range.gdn, TapVerifyDims::kSlots));
       s.tv.gdn_spec = s.gdn_spec.get();
       s.tv.slots = TapVerifyDims::kSlots;
-      s.tv.taps = &drafter_->taps();
+      s.tv.taps = i == 0 && link_->tap_stage ? link_->tap_stage.get() : &drafter_->taps();
       s.tv.layers = drafter_->tap_layers();
     }
     for (uint32_t M = 1; M <= drafter_->max_k() + 1; ++M)

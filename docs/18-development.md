@@ -30,6 +30,7 @@ The usual flags:
 | `--max-num-seqs N` | `1` | Qwen3.8-Flash-Next: the engine `b70-serve --max-num-seqs N` runs (N requests' state on one KV page pool), request 0 timed alone |
 | `--n-gram-location ssd\|ram\|auto` | `ssd` | as for `b70-serve`; with `ssd`, `--ids` also checks every step's n-gram table row ids against the card's |
 | `--tp-landing peer\|host` | `peer` | as for `b70-serve` |
+| `--pp-landing peer\|host` | `peer` | with `--parallel pp`: `host` crosses the hand-off through pinned host memory, for two cards without peer access (Qwen3.8) |
 
 Developer flags:
 

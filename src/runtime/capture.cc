@@ -1794,6 +1794,24 @@ class Capture {
     step_.list.wait_event(link_->event);
     step_.list.copy(b_.resid.ptr(), link_->land_resid, handoff_resid_bytes());
     step_.list.copy(b_.norm_sumsq.ptr(), link_->land_sumsq, handoff_sumsq_bytes());
+    if (mode_ == Mode::StageVerifyTaps && link_->tap_stage) taps_in();
+  }
+
+  // The host route beside a drafter: the taps device 0 staged in host memory, every row's columns of the sites
+  // before this stage (taps 0 .. n0 - 1: the tapped layers ascend, so device 0's sites come first), into the
+  // drafter's buffer. This stage's own taps follow in its walk.
+  void taps_in() {
+    uint32_t n0 = 0;
+    for (uint32_t site = 0; site < stage_->first; ++site)
+      for (uint32_t t : sites_.at(site)) {
+        require(t == n0, "device 0's taps are not the first of the drafter's tapped layers");
+        ++n0;
+      }
+    if (n0 == 0) return;
+    const size_t row = size_t(d_.hidden) * kBf16, n = tv_->layers.size();
+    const auto* stage = static_cast<const uint8_t*>(link_->tap_stage);
+    for (uint32_t m = 0; m < kCapM; ++m)
+      step_.list.copy(at(*tv_->taps, size_t(m) * n * row), stage + size_t(m) * n * row, size_t(n0) * row);
   }
 
   // what a stage's verify list needs - its verify slots, sized for its own GDN
