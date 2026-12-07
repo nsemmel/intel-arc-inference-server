@@ -264,7 +264,7 @@ struct Flags {
   std::string tp_landing = "peer";
   [[=Help("peer|host", "--parallel pp: where the hand-off lands. peer (the default): device 1's\n"
                        "VRAM (needs peer access); host: pinned host memory, two copies a crossing,\n"
-                       "for cards without peer access (Qwen3.8).")]]
+                       "for cards without peer access (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B).")]]
   std::string pp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N) (auto: the split whose heavier card\n"
                     "holds the fewest bytes). An override, for experiments; it implies pp.")]]
@@ -1428,9 +1428,10 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1 && !replica) ctx.push_back(c1.get());
   const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : c0->memory_bytes()};
-  if (devs == 2 && !da.pipe.tp() && !c0->can_access_peer(*c1))
+  if (devs == 2 && !da.pipe.tp() && !da.host_landing && !c0->can_access_peer(*c1))
     throw std::runtime_error("--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer is false), "
-                             "and the hand-off writes it (docs/01-hardware.md)");
+                             "and the hand-off writes it (docs/01-hardware.md); --pp-landing host crosses through host "
+                             "memory instead");
   const cq::Settled s = cq::settle(full, da, dev, a.snapshot_dir, files->ple ? &*files->ple : nullptr);
   loader::Q4LoadedModel model = [&] {
     StdoutToStderr redirect;
@@ -1588,6 +1589,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     std::print(stderr, "layers: {:d} of the checkpoint's {:d} (--layers: development mode)\n", model.desc.layers,
                model.checkpoint_layers);
   runtime::PipelineOptions opt;
+  opt.host_landing = da.host_landing;   // --pp-landing host
   runtime::qwen4exp::Qwen4ExpEngine engine(ctx, std::move(model), s.max_len, /*debug_tap=*/false, opt, {},
                                            da.host_experts, drafter ? &drafter->d : nullptr);
   if (drafter) drafter->attach(engine, ctx, s.max_len);
@@ -2443,10 +2445,9 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--pp-landing expects peer or host, got '" + f.pp_landing + "'");
   if (f.pp_landing == "host" && f.parallel != "pp")
     throw std::runtime_error("--pp-landing host belongs to --parallel pp");
-  if (f.pp_landing == "host" && (cli::inkling2::is_inkling2(path) || cli::qwen4exp::is_qwen4exp(path) ||
-                                 cli::kolibri::is_kolibri(path)))
-    throw std::runtime_error("--pp-landing host: only Qwen3.8's pipeline crosses through host memory so far; this "
-                             "model's pp needs peer access (or run --parallel tp --tp-landing host)");
+  if (f.pp_landing == "host" && (cli::inkling2::is_inkling2(path) || cli::kolibri::is_kolibri(path)))
+    throw std::runtime_error("--pp-landing host: Qwen3.8 and the Qwen4 family's pipelines cross through host memory; "
+                             "this model's pp needs peer access (or run --parallel tp --tp-landing host)");
   cli::allow_pair_without_peer = f.parallel == "replica" || f.tp_landing == "host" || f.pp_landing == "host";
   if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
   if (f.pp_landing == "host")
@@ -2761,7 +2762,7 @@ int run(int argc, char** argv) {
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
-    qa.host_landing = f.tp_landing == "host";
+    qa.host_landing = f.tp_landing == "host" || f.pp_landing == "host";
     qs.mtp_k = mtp_k;       // the deepest K; the server picks each iteration's (options.mtp_adaptive)
     qs.dflash = dflash;     // --spec dflash: the drafter in place of the head
     qa.load_mtp = qs.loads_head();

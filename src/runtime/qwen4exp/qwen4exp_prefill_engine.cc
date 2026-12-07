@@ -171,7 +171,8 @@ void Qwen4ExpEngine::prepare_prefill() {
   for (uint32_t i = 0; i < devices(); ++i)
     ps->dev.push_back(std::make_unique<Qwen4ExpPrefillState::Dev>(stage_ctx(i), d, max_len_, rows));
   if (devices() == 2)
-    for (auto& l : ps->link) l = std::make_unique<PipelineLink>(stage_ctx(0), stage_ctx(1), pf_landing_layout(d, rows));
+    for (auto& l : ps->link)
+      l = std::make_unique<PipelineLink>(stage_ctx(0), stage_ctx(1), pf_landing_layout(d, rows), opt_.host_landing);
   if (q().mtp) {
     ps->dev[devices() - 1]->mtp_R = std::make_unique<l0::Mem>(stage_ctx(devices() - 1), l0::MemKind::Device,
                                                               pf_dev_sizes(d, rows, true, false).mtp_R);
@@ -288,7 +289,8 @@ void Qwen4ExpEngine::prepare_prefill() {
                        model_.hc_slab_bytes[i];
     pf_bytes_ += pf_dev_bytes_[i];
     contract_assert(ps->dev[i]->s.bytes() == prefill_sizes(d, max_len_, rows).total());   // prefill_sizes()'s scratch
-    contract_assert(!ps->link[0] || link == pf_link_bytes(d, i, rows));                  // pf_link_bytes()'s link
+    contract_assert(!ps->link[0] || link == (opt_.host_landing ? 0 : pf_link_bytes(d, i, rows)));   // pf_link_bytes()'s
+                                                                                                  // link (host: none)
     contract_assert(!D.H1 || pair == pf_pair_bytes(d, rows));                            // pf_pair_bytes()'s rows
     contract_assert(!D.i8 || D.i8->bytes() <= pf_int8_bytes(d, rows));                   // within pf_int8_bytes()
   }
@@ -547,7 +549,7 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
                                                            int64_t(base) + int64_t(ids.size()) - drafter_->window()))
                                : 0;
   const size_t tap_row = drafter_ ? drafter_->tap_layers().size() * size_t(d.hidden) * 2 : 0;
-  std::vector<Q4PfTaps> ctaps(n);
+  std::vector<Q4PfTaps> ctaps(n), ctaps0(n);   // ctaps0: device 0's (the host route: into the staging's host twin)
   if (drafter_)
     for (uint32_t j = 0; j < n; ++j) {
       const Chunk& c = chunks[j];
@@ -556,6 +558,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       if (t.r0 < c.C) t.dst = df_staging_->as<uint8_t>() + (size_t(c.pos) + t.r0 - ws) * tap_row;
       t.stride = uint32_t(drafter_->tap_layers().size()) * d.hidden;
       t.layers = &drafter_->tap_layers();
+      ctaps0[j] = t;
+      ctaps0[j].dst = df_stage_for(0, t.dst);
     }
   // chunk j's tapped rows into the drafter's ring: at prefill width in the last device's finished chunk scratch,
   // waited for there (the next chunk's walk reuses the scratch, a hook's snapshot reads the ring); else 8 rows a replay
@@ -567,7 +571,9 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
     const auto df = df_use();   // the request's session
     flush_projection();
     const auto t0 = std::chrono::steady_clock::now();
+    df_pull(D.cx, ctaps[j].dst, rows);
     if (!q4_project_wide(*drafter_, D.cx, D.kc, D.s, d, max_len_, wrows, ctaps[j].dst, at, rows)) {
+      if (df_staging_host_ && !D.cx.wait_for(tmo)) fail("the drafter's tap rows did not cross to the last device");
       drafter_project(ctaps[j].dst, at, rows);
       return;
     }
@@ -739,7 +745,8 @@ void Qwen4ExpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk) {
       const Chunk& ch = chunks[j0 + h];
       if (staged) rv[h] = D.ring->view(h == 0, h + 1 == m);
       c[h] = {ch.pos, ch.C, inj ? D.inj[h].get() : nullptr, head ? &mp[h] : nullptr, D.ctl_at(h), D.ids_at(h),
-              staged ? &rv[h] : nullptr, m == 2 && h == 0 ? &D.own : nullptr, drafter_ ? &ctaps[j0 + h] : nullptr,
+              staged ? &rv[h] : nullptr, m == 2 && h == 0 ? &D.own : nullptr,
+              drafter_ ? &(i == 0 ? ctaps0 : ctaps)[j0 + h] : nullptr,
               i == pd ? ple_rows(j0 + h) : nullptr, wrows};
     }
     const auto before = [&](uint32_t h, uint32_t l) {
@@ -1070,7 +1077,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
   std::vector<Part> all;
   for (uint32_t h = 0; h < npass; ++h) all.insert(all.end(), parts[h].begin(), parts[h].end());
   std::vector<Qwen4ExpMtpPrefill> mp(all.size());
-  std::vector<Q4PfTaps> taps(all.size());
+  std::vector<Q4PfTaps> taps(all.size()), taps0(all.size());   // taps0: device 0's on the host route
   std::array<std::array<std::vector<Q4PfRun>, kPfDepth>, 2> pr;
   for (uint32_t h = 0, j = 0; h < npass; ++h) {
     if (ple_ssd) {
@@ -1092,6 +1099,8 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         x.stride = uint32_t(drafter_->tap_layers().size()) * d.hidden;
         x.layers = &drafter_->tap_layers();
         tp = &x;
+        taps0[j] = x;
+        taps0[j].dst = df_stage_for(0, x.dst);
       }
       if (q().mtp) {   // the head's pass covers positions pos - 1 .. pos + rows - 2 (from 0 at pos 0)
         Control* hc = part_ctl(ndev - 1, j) + 1;
@@ -1113,7 +1122,7 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
         pr[i][h].push_back({t.row0, t.pos, t.rows, &stage_buffers(i), c, D.ids_at(h) + t.row0,
                             ple_ssd && i == pd ? ple_chunks_[h]->as<uint8_t>() + size_t(t.row0) * Q4PleStage::row_bytes(d)
                                                : nullptr,
-                            q().mtp && i + 1 == ndev ? &mp[j] : nullptr, tp});
+                            q().mtp && i + 1 == ndev ? &mp[j] : nullptr, tp && i == 0 ? &taps0[j] : tp});
       }
       ++j;
     }
@@ -1199,7 +1208,9 @@ void Qwen4ExpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
       const auto df = df_use();
       flush_projection();
       const uint8_t* staging = df_staging_->as<uint8_t>() + size_t(stage0[k]) * tap_row;
+      df_pull(D.cx, staging, end - df_from[k]);
       if (!q4_project_wide(*drafter_, D.cx, D.kc, D.s, d, max_len_, wrows, staging, df_from[k], end - df_from[k])) {
+        if (df_staging_host_ && !D.cx.wait_for(tmo)) fail("the drafter's tap rows did not cross to the last device");
         drafter_project(staging, df_from[k], end - df_from[k]);
         continue;
       }
@@ -1269,6 +1280,28 @@ void Qwen4ExpEngine::prefill_head(uint32_t slot) {
   if (pass_heads_.empty())
     for (auto& d : P.dev)
       if (d->lend) d->lend->fill();
+}
+
+// --- the host route's prompt taps (PipelineOptions::host_landing, two cards) ------------------------------------
+
+void* Qwen4ExpEngine::df_stage_for(uint32_t dev, void* staging) const {
+  if (dev != 0 || !df_staging_host_ || !staging) return staging;
+  return df_staging_host_->as<uint8_t>() + (static_cast<uint8_t*>(staging) - df_staging_->as<uint8_t>());
+}
+
+void Qwen4ExpEngine::df_pull(prefill::Context& cx, const void* staging, uint32_t rows) const {
+  if (!df_staging_host_ || rows == 0) return;
+  const model::Qwen4ExpDesc& d = model_.desc;
+  const std::vector<uint32_t>& t = drafter_->tap_layers();
+  // device 0's taps: layer l's where device 0 holds the layer whose walk takes it (l + 1 where it is read at the next
+  // layer's input) - the first n0 of the ascending tapped layers
+  const uint32_t read = kernels::qwen4exp::taps_at_read(kernels::qwen4exp::shapes(d)) ? 1 : 0;
+  const uint32_t first1 = model_.parts[1].first;
+  const size_t n0 = size_t(std::count_if(t.begin(), t.end(), [&](uint32_t l) { return l + read < first1; }));
+  if (n0 == 0) return;
+  const size_t slot = size_t(d.hidden) * 2, row = t.size() * slot;
+  const size_t at = static_cast<const uint8_t*>(staging) - df_staging_->as<uint8_t>();
+  cx.copy_2d(df_staging_->as<uint8_t>() + at, row, df_staging_host_->as<uint8_t>() + at, row, n0 * slot, rows);
 }
 
 }  // namespace runtime::qwen4exp

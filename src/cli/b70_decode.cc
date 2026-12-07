@@ -142,7 +142,8 @@ struct Flags {
   std::string tp_landing = "peer";
   [[=Help("peer|host", "--parallel pp: where the hand-off lands. peer (the default): device 1's\n"
                        "VRAM, which needs peer access from device 0; host: pinned host memory,\n"
-                       "two copies a crossing, for cards without peer access (Qwen3.8).")]]
+                       "two copies a crossing, for cards without peer access (Qwen3.8, the\n"
+                       "Qwen4 family).")]]
   std::string pp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N); an override, it implies pp.")]] Arg<std::string> pipeline_split{"auto"};
   [[=Help("N|auto", "Kolibri-1 / Qwen3.8-Flash-Next: load only the first N layers\n"
@@ -1204,10 +1205,9 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--pp-landing expects peer or host, got '" + f.pp_landing + "'");
   if (f.pp_landing == "host" && f.parallel != "pp")
     throw std::runtime_error("--pp-landing host belongs to --parallel pp");
-  if (f.pp_landing == "host" &&
-      (inkling || cli::qwen4exp::is_qwen4exp(path) || cli::kolibri::is_kolibri(path)))
-    throw std::runtime_error("--pp-landing host: only Qwen3.8's pipeline crosses through host memory so far; this "
-                             "model's pp needs peer access (or run --parallel tp --tp-landing host)");
+  if (f.pp_landing == "host" && (inkling || cli::kolibri::is_kolibri(path)))
+    throw std::runtime_error("--pp-landing host: Qwen3.8 and the Qwen4 family's pipelines cross through host memory; "
+                             "this model's pp needs peer access (or run --parallel tp --tp-landing host)");
   cli::allow_pair_without_peer = f.tp_landing == "host" || f.pp_landing == "host";
   if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
   if (f.pp_landing == "host")
@@ -1431,7 +1431,7 @@ int run(int argc, char** argv) {
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
     qa.profile = profile;
     qa.seqs = f.max_num_seqs.value;
-    qa.host_landing = f.tp_landing == "host";
+    qa.host_landing = f.tp_landing == "host" || f.pp_landing == "host";
     return cli::qwen4exp::run_decode<StdoutToStderr>(qa);
   }
   if (have_layers)

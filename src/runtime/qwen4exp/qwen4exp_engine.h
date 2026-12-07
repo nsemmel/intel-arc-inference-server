@@ -32,6 +32,10 @@
 #include "runtime/qwen4exp/qwen4exp_ple_stage.h"
 #include "runtime/tap_drafter.h"
 
+namespace runtime::prefill {
+class Context;   // runtime/prefill/context.h (the prefill library)
+}
+
 // Qwen3.8-Flash-Next's decode loop - runtime::Engine's contract (KolibriEngine's arrangement) on one
 // card or, pieces, two: it owns the weights (each layer on its device: loader::load_qwen4exp's parts,
 // the PLE table in host USM), one Qwen4ExpBuffers and one captured list per device, and a token is a replay of
@@ -677,6 +681,21 @@ class Qwen4ExpEngine {
   // the prefill's tap staging on the last device: the drafter's window() rows of [taps][hidden] bf16
   [[=gs::Outside("the drafter's prompt tap staging: memory_use and the plan's drafter term count it")]]
   std::unique_ptr<l0::Mem> df_staging_;
+  // The host route on two cards (PipelineOptions::host_landing): device 0's walk writes its taps' columns into this
+  // pinned host twin of df_staging_ (same layout) instead of the last device's memory; df_pull copies them across
+  // before a projection reads the rows.
+  [[=gs::Outside("pinned host memory: outside the device plan")]]
+  std::unique_ptr<l0::Mem> df_staging_host_;
+  // The taps device `dev`'s verify lists write: the selected request's drafter taps, or on the host route device 0's
+  // through its link's host stage (PipelineLink::tap_stage).
+  void* df_taps_of(uint32_t dev) const {
+    return dev == 0 && q().link && q().link->tap_stage ? q().link->tap_stage->ptr() : drafter_->taps().ptr();
+  }
+  // Where device 0's prompt taps go for a staging address (its host twin on the host route; else the address).
+  void* df_stage_for(uint32_t dev, void* staging) const;
+  // The host route: device 0's tap columns of `rows` staged rows at `staging` from the twin into df_staging_, on the
+  // last device's prefill list `cx` (nothing appended on the peer route).
+  void df_pull(prefill::Context& cx, const void* staging, uint32_t rows) const;
   // set by prepare_prefill (b70_qwen4exp_prefill) - releases a prefill list waiting on a hand-off that will
   // not come and waits (bounded) for every prefill list to go idle; reset() calls it.
   std::function<bool()> pf_settle_;

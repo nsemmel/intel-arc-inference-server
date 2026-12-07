@@ -130,7 +130,8 @@ struct DecodeArgs {
   runtime::PrefillBackend pp_backend = runtime::PrefillBackend::L0;
   // What else was asked for, for the refusals.
   bool mtp = false, kv8 = false, profile = false;
-  bool host_landing = false;    // --tp-landing host: the TP crossings through pinned host memory (no peer access)
+  // --tp-landing host / --pp-landing host: the two-card crossings through pinned host memory (no peer access)
+  bool host_landing = false;
   // b70-serve's --spec mtp / --spec loads the MTP head - the planner (settle) then carries its weights, its
   // buffers and the verify rows (runtime::qwen4exp::plan(..., mtp)). b70-decode never sets it.
   bool load_mtp = false;
@@ -733,9 +734,10 @@ int run_decode(DecodeArgs a) {
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1) ctx.push_back(c1.get());
   std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : c0->memory_bytes()};
-  if (devs == 2 && !c0->can_access_peer(*c1))
+  if (devs == 2 && !a.host_landing && !c0->can_access_peer(*c1))
     throw std::runtime_error("--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer is false), and "
-                             "the hand-off writes it (docs/01-hardware.md)");
+                             "the hand-off writes it (docs/01-hardware.md); --pp-landing host crosses through host memory "
+                             "instead");
   const Settled s = settle(full, a, dev, a.path, ple ? &*ple : nullptr);
   if (need > s.max_len)
     throw std::runtime_error("the prompt / --depth plus " + std::to_string(after) + " generated ids exceeds max_len " +
@@ -753,6 +755,7 @@ int run_decode(DecodeArgs a) {
     std::print(stderr, "layers: {:d} of the checkpoint's {:d} (--layers: development mode; the final mixer reads layer "
                "{:d}'s H)\n", model.desc.layers, model.checkpoint_layers, model.desc.layers - 1);
   runtime::PipelineOptions opt;
+  opt.host_landing = a.host_landing;
   runtime::qwen4exp::Qwen4ExpEngine eng(ctx, std::move(model), s.max_len, /*debug_tap=*/!a.dump_taps.empty(), opt,
                                         {}, a.host_experts);
   eng.check_ple_ids(!a.bench);   // a small copy a step: off the timed bench
