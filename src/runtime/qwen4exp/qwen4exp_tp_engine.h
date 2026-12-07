@@ -119,8 +119,8 @@ struct Q4TpOptions {
   bool per_row_moe = false;                     // tests / probes only: CaptureOptions::force_per_row_moe
   bool eight_rows = false;                      // tests / probes only: CaptureOptions::eight_rows (with the head)
   // The host route: every decode crossing lands in pinned host memory both cards reach, read by the _LH twins
-  // (kernels::qwen4exp::tp_reads_landing) - for two cards without peer access. Decode only so far: the prefill's
-  // crossing (copy-engine sends into the peer's VRAM) and the split DFlash drafter are not ported, and refuse.
+  // (kernels::qwen4exp::tp_reads_landing) - for two cards without peer access. The prefill's crossings go in two
+  // copies through pinned host stages (Q4TpPrefill::host). The split DFlash drafter is not ported, and refuses.
   bool host_landing = false;
 };
 

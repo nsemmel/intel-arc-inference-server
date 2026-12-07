@@ -946,6 +946,13 @@ struct TpPfHostSizes {
   [[=gs::scratch]] size_t ctl = 0;
   [[=gs::scratch]] size_t rctl = 0;
   [[=gs::scratch]] size_t hctl = 0;
+  // the host route's stages (Q4TpPrefill::host, pinned host memory, outside the device plan): the fold slots' mirror,
+  // and per chunk its x rows, residual rows and one QSA layer's selection rows. Named for the buffers check;
+  // Q4TpPrefillState sizes them where it allocates them
+  [[=gs::scratch]] size_t stage_fold = 0;
+  [[=gs::scratch]] size_t stage_x = 0;
+  [[=gs::scratch]] size_t stage_H = 0;
+  [[=gs::scratch]] size_t stage_lists = 0;
 };
 static_assert(gs::sizes_problem<TpPfDevSizes, SnapTensor>().empty(), gs::sizes_problem<TpPfDevSizes, SnapTensor>());
 static_assert(gs::sizes_problem<TpPfHostSizes, SnapTensor>().empty(), gs::sizes_problem<TpPfHostSizes, SnapTensor>());
