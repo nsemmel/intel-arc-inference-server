@@ -1,5 +1,6 @@
 #include "l0/sync_event.h"
 #include <stdexcept>
+#include "l0/dma_barrier.h"
 #include "l0/error.h"
 
 namespace l0 {
@@ -41,17 +42,22 @@ SyncEvent::~SyncEvent() {
 }
 
 void SyncEvent::host_reset() { ZE_CHECK(zeEventHostReset(e_)); }
-void SyncEvent::host_signal() { ZE_CHECK(zeEventHostSignal(e_)); }
+void SyncEvent::host_signal() {
+  dma_wmb();
+  ZE_CHECK(zeEventHostSignal(e_));
+}
 bool SyncEvent::signalled() const {
   const ze_result_t r = zeEventQueryStatus(e_);
   if (r == ZE_RESULT_NOT_READY) return false;
   ZE_CHECK(r);
+  dma_rmb();
   return true;
 }
 bool SyncEvent::host_wait(uint64_t timeout_ns) const {
   const ze_result_t r = zeEventHostSynchronize(e_, timeout_ns);
   if (r == ZE_RESULT_NOT_READY) return false;
   ZE_CHECK(r);
+  dma_rmb();
   return true;
 }
 
@@ -93,11 +99,15 @@ SyncEventPool::~SyncEventPool() {
 }
 
 void SyncEventPool::host_reset(uint32_t i) { ZE_CHECK(zeEventHostReset(e_.at(i))); }
-void SyncEventPool::host_signal(uint32_t i) { ZE_CHECK(zeEventHostSignal(e_.at(i))); }
+void SyncEventPool::host_signal(uint32_t i) {
+  dma_wmb();
+  ZE_CHECK(zeEventHostSignal(e_.at(i)));
+}
 bool SyncEventPool::host_wait(uint32_t i, uint64_t timeout_ns) const {
   const ze_result_t r = zeEventHostSynchronize(e_.at(i), timeout_ns);
   if (r == ZE_RESULT_NOT_READY) return false;
   ZE_CHECK(r);
+  dma_rmb();
   return true;
 }
 
@@ -105,6 +115,7 @@ bool SyncEventPool::signalled(uint32_t i) const {
   const ze_result_t r = zeEventQueryStatus(e_.at(i));
   if (r == ZE_RESULT_NOT_READY) return false;
   ZE_CHECK(r);
+  dma_rmb();
   return true;
 }
 }  // namespace l0

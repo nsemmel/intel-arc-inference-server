@@ -24,7 +24,9 @@ class SyncEvent {
   SyncEvent& operator=(const SyncEvent&) = delete;
 
   void host_reset();         // zeEventHostReset
-  void host_signal();        // zeEventHostSignal: releases a list waiting on it
+  // zeEventHostSignal: releases a list waiting on it. dma_wmb() first: the CPU's earlier stores to host memory that
+  // the list reads next (the CPU experts' rows, say) come before the signal.
+  void host_signal();
   bool signalled() const;    // zeEventQueryStatus == SUCCESS
   // zeEventHostSynchronize with a bound - true once signalled, false when
   // `timeout_ns` passed first (the event is left as it is). The prefill pipeline's host
@@ -50,7 +52,7 @@ class SyncEventPool {
   uint32_t size() const { return uint32_t(e_.size()); }
   ze_event_handle_t handle(uint32_t i) const { return e_.at(i); }
   void host_reset(uint32_t i);
-  void host_signal(uint32_t i);
+  void host_signal(uint32_t i);   // as SyncEvent::host_signal
   bool signalled(uint32_t i) const;
   bool host_wait(uint32_t i, uint64_t timeout_ns) const;   // SyncEvent::host_wait's, for event i
 

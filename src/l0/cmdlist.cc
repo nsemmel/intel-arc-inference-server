@@ -1,6 +1,7 @@
 #include "l0/cmdlist.h"
 #include <vector>
 #include "common/copy_chunks.h"
+#include "l0/dma_barrier.h"
 #include "l0/error.h"
 #include "l0/event.h"
 #include "l0/kernel.h"
@@ -80,11 +81,15 @@ void CmdList::wait_event(ze_event_handle_t e) {
 void CmdList::reset_event(ze_event_handle_t e) { ZE_CHECK(zeCommandListAppendEventReset(l_, e)); }
 void CmdList::close() { ZE_CHECK(zeCommandListClose(l_)); }
 void CmdList::reset() { ZE_CHECK(zeCommandListReset(l_)); }
-void CmdList::host_synchronize() { ZE_CHECK(zeCommandListHostSynchronize(l_, UINT64_MAX)); }
+void CmdList::host_synchronize() {
+  ZE_CHECK(zeCommandListHostSynchronize(l_, UINT64_MAX));
+  dma_rmb();
+}
 bool CmdList::host_synchronize(uint64_t timeout_ns) {
   const ze_result_t r = zeCommandListHostSynchronize(l_, timeout_ns);
   if (r == ZE_RESULT_NOT_READY) return false;
   ZE_CHECK(r);
+  dma_rmb();
   return true;
 }
 }  // namespace l0
