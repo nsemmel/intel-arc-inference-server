@@ -24,6 +24,9 @@ inline std::string tp_cross_variant(unsigned M, unsigned hidden, unsigned fold_g
          std::to_string(s_loc) + (folded ? "_F" : "_X") + "_R" + std::to_string(rank) +
          (mrows == kTpMRows ? std::string() : "_MR" + std::to_string(mrows)) + (wire_bf16 ? "_BF16" : "");
 }
+// The host route's twin of a tp_cross binary (src/kernels/CMakeLists.txt add_tp_land_host_twin, tp_wire.h
+// TP_LAND_HOST): the same crossing with its landing in pinned host memory, every landing word read uncached.
+inline std::string tp_land_host(const std::string& tp_cross) { return tp_cross + "_LH"; }
 // The split-K S a tp card's gate||up (its shape's `s`) is looked up and bound at in a list of M rows: 1 at the 32-row
 // step (its kSmallMTuning row in the 2x8 work-group, the SiLU's _S1 build), else the shape's.
 inline unsigned tp_gate_up_s(unsigned M, unsigned s) { return M == kTpWideMRows ? 1 : s; }

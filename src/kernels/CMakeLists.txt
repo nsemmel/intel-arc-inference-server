@@ -824,6 +824,18 @@ endif()
 #            the verify rows: TP_FOLD_SEND, tp_fold_send.h - the last work-group under a chunk sends it); tp_send is
 #            left to the slices form and the DFlash drafter
 option(B70_TP "build the tensor-parallel decode variants" ON)
+# The host route's twin of a tp_cross binary: the same build with TP_LAND_HOST=1, named <NAME>_LH
+# (kernels::tp_land_host). Its landing is pinned host memory, read with uncached loads (tp_wire.h LAND_LOAD), for
+# two cards that cannot access each other's memory.
+function(add_tp_land_host_twin NAME)
+  get_property(_a GLOBAL PROPERTY B70_OCLOC_ARGS_${NAME})
+  if(NOT _a)
+    message(FATAL_ERROR "add_tp_land_host_twin(${NAME}): no add_ocloc_kernel line builds it")
+  endif()
+  cmake_parse_arguments(P "" "SOURCE" "DEFINES;DEPENDS;OPTIONS" ${_a})
+  add_ocloc_kernel(${NAME}_LH SOURCE ${P_SOURCE} DEFINES ${P_DEFINES} TP_LAND_HOST=1 OPTIONS ${P_OPTIONS}
+                   DEPENDS ${P_DEPENDS})
+endfunction()
 if(B70_TP)
   set(TP_CL ${CMAKE_CURRENT_SOURCE_DIR}/tp.cl)
   add_gemv_variant(1 5120 8192 1 1)     # qkv||z, a card's heads
@@ -864,6 +876,8 @@ if(B70_TP)
                 DEFINES TP_CROSS=1 M=1 K=5120 FOLD_G=20 S_LOC=2 FOLDED=0 RANK=${R})
     b70_variant(tp NAME tp_cross_M1_K5120_G20_S4_F_R${R} SOURCE ${TP_CL}
                 DEFINES TP_CROSS=1 M=1 K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R})
+    add_tp_land_host_twin(tp_cross_M1_K5120_G20_S2_X_R${R})
+    add_tp_land_host_twin(tp_cross_M1_K5120_G20_S4_F_R${R})
   endforeach()
   # tp_argmax_M<M>_N<rows>_U<real rows>_B<first id> (kernels::tp_argmax_variant): card 0 ids 0..124159 (all real),
   # card 1 ids 124160..248319 of which 248077 - 124160 = 123917 real (argmax.cl's VOCAB_USED mask, per half).
@@ -1138,6 +1152,7 @@ if(B70_TP AND B70_MTP)
     foreach(R 0 1)
       b70_variant(tp NAME tp_cross_M${MM}_K5120_G20_S4_F_R${R} SOURCE ${TP_CL}
                   DEFINES TP_CROSS=1 M=${MM} K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R})
+      add_tp_land_host_twin(tp_cross_M${MM}_K5120_G20_S4_F_R${R})
     endforeach()
     set(_tp_am ${CTRL_DEFINES} CTRL_OUTV=20 TP_ARGMAX=1 M=${MM} VOCAB=124160)
     b70_variant(tp NAME tp_argmax_M${MM}_N124160_U124160_B0 SOURCE ${TP_CL}
@@ -1210,6 +1225,7 @@ if(B70_TP AND B70_MTP AND B70_VERIFY_M8)
     foreach(R 0 1)
       b70_variant(tp NAME tp_cross_M${MM}_K5120_G20_S4_F_R${R} SOURCE ${TP_CL}
                   DEFINES TP_CROSS=1 M=${MM} K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R})
+      add_tp_land_host_twin(tp_cross_M${MM}_K5120_G20_S4_F_R${R})
     endforeach()
     set(_tp_am ${CTRL_DEFINES} CTRL_OUTV=20 TP_ARGMAX=1 M=${MM} VOCAB=124160)
     b70_variant(tp NAME tp_argmax_M${MM}_N124160_U124160_B0 SOURCE ${TP_CL}
@@ -2927,6 +2943,7 @@ if(B70_TP AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
       # their folded rows in bf16 on the wire (tp.cl TP_WIRE_BF16, half the bytes)
       b70_variant(tp NAME tp_cross_M${MM}_K5120_G20_S4_F_R${R}_MR32_BF16 SOURCE ${TP_CL}
                   DEFINES TP_CROSS=1 M=${MM} K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R} TP_MROWS=32 TP_WIRE_BF16=1)
+      add_tp_land_host_twin(tp_cross_M${MM}_K5120_G20_S4_F_R${R}_MR32_BF16)
     endforeach()
   endforeach()
   set(_tp_am16 CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=32 CTRL_OUT=48 CTRL_DEBUG=18 CTRL_OUTV=128 TP_ARGMAX=1 M=16

@@ -587,10 +587,10 @@ __kernel void q4_moe_finish(__global const uint* restrict route, __global const 
     if (SYS_LOAD(state, memory_order_relaxed) == 0u) {   // after a failure: no spin, the host throws anyway
       uint got = 0u, i = 0u;
       do {
-        got = SYS_LOAD(land + FLAG(slot, j), memory_order_acquire);
+        got = LAND_LOAD(land + FLAG(slot, j), memory_order_acquire);
       } while (got != want && ++i < spin_limit);
       const uint stamp = got == want ? tp_stamp(state, land + TRAILER(slot, j), want, spin_limit)
-                                     : SYS_LOAD(land + TRAILER(slot, j), memory_order_acquire);
+                                     : LAND_LOAD(land + TRAILER(slot, j), memory_order_acquire);
       const uint status = got != want ? 1u : (stamp != want ? 2u : 0u);
       if (status != 0u) tp_record(state, status, got, stamp, want, j);
       if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);
@@ -603,7 +603,7 @@ __kernel void q4_moe_finish(__global const uint* restrict route, __global const 
   float v[SLOTS];
   for (uint k = 0; k < SLOTS; ++k) {
     const size_t e = ((size_t)k * M + m) * HIDDEN + n;
-    const float a = slots[e], b = as_float(SYS_LOAD(src + e, memory_order_relaxed));
+    const float a = slots[e], b = as_float(LAND_LOAD(src + e, memory_order_relaxed));
     float acc = 0.f;
 #if RANK == 0
     acc += a;

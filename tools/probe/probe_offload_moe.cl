@@ -2,7 +2,7 @@
 // checks the committed copy). Offload probe: src/kernels/qwen4exp/q4_moe.cl with exactly its two expert-address lines
 // (Q4_EXPERT_GU / Q4_EXPERT_DN) replaced by a u64 pointer-table read - `w` is the layer's table: gate||up
 // pointers [0, 512), down pointers [512, 1024); the down launch is bound at table + 512 entries.
-// source sha256 df8c13579306cbe5f3b75b50e11efebc14b91d03e37d4c19bc8583d2f3246f80
+// source sha256 84b425961401d8f084ced132736de5c5fb22c9246818c333e6c2aae2619660f2
 // q4_moe.cl - Qwen3.8-Flash-Next's MoE block at 512 experts / top-10 / 640 - the
 // router's softmax route and the 11-slot block (10 routed + the shared expert). Two families, each compiled only
 // when its defines are given (kol_moe.cl's arrangement; moe.cl's semantics - Qwen3.5-MoE's softmax router - at
@@ -592,10 +592,10 @@ __kernel void q4_moe_finish(__global const uint* restrict route, __global const 
     if (SYS_LOAD(state, memory_order_relaxed) == 0u) {   // after a failure: no spin, the host throws anyway
       uint got = 0u, i = 0u;
       do {
-        got = SYS_LOAD(land + FLAG(slot, j), memory_order_acquire);
+        got = LAND_LOAD(land + FLAG(slot, j), memory_order_acquire);
       } while (got != want && ++i < spin_limit);
       const uint stamp = got == want ? tp_stamp(state, land + TRAILER(slot, j), want, spin_limit)
-                                     : SYS_LOAD(land + TRAILER(slot, j), memory_order_acquire);
+                                     : LAND_LOAD(land + TRAILER(slot, j), memory_order_acquire);
       const uint status = got != want ? 1u : (stamp != want ? 2u : 0u);
       if (status != 0u) tp_record(state, status, got, stamp, want, j);
       if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);
@@ -608,7 +608,7 @@ __kernel void q4_moe_finish(__global const uint* restrict route, __global const 
   float v[SLOTS];
   for (uint k = 0; k < SLOTS; ++k) {
     const size_t e = ((size_t)k * M + m) * HIDDEN + n;
-    const float a = slots[e], b = as_float(SYS_LOAD(src + e, memory_order_relaxed));
+    const float a = slots[e], b = as_float(LAND_LOAD(src + e, memory_order_relaxed));
     float acc = 0.f;
 #if RANK == 0
     acc += a;

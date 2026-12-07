@@ -179,14 +179,14 @@ void tp_send(__global const float* restrict partials, __global uint* land, __glo
 #if TP_WIRE_BF16
 #define REMOTE_PART(acc)                                                                  \
   for (uint s = 0; s < S_MSG; ++s) {                                                      \
-    const uint w = SYS_LOAD(REMOTE_SRC(s) + ((((size_t)s * M + m) * K + k) >> 1),         \
-                            memory_order_relaxed);                                        \
+    const uint w = LAND_LOAD(REMOTE_SRC(s) + ((((size_t)s * M + m) * K + k) >> 1),        \
+                             memory_order_relaxed);                                       \
     acc += bf16f((ushort)((k & 1u) ? (w >> 16) : (w & 0xFFFFu)));                         \
   }
 #else
 #define REMOTE_PART(acc)                                                                  \
   for (uint s = 0; s < S_MSG; ++s)                                                        \
-    acc += as_float(SYS_LOAD(REMOTE_SRC(s) + ((size_t)s * M + m) * K + k, memory_order_relaxed));
+    acc += as_float(LAND_LOAD(REMOTE_SRC(s) + ((size_t)s * M + m) * K + k, memory_order_relaxed));
 #endif
 #ifdef TP_WIRE_COLS
 #define REMOTE_SRC(s) (land + (s_want[(s) * WIRE_PER_G + (k - k0) / TP_WIRE_COLS] & 1u) * DATA_WORDS)
@@ -211,10 +211,10 @@ __kernel void tp_res_fold(__global const float* restrict mine, __global const ui
     if (SYS_LOAD(state, memory_order_relaxed) == 0u) {   // after a failure: no spin, the host throws anyway
       uint got = 0u, i = 0u;
       do {
-        got = SYS_LOAD(land + FLAG(slot, j), memory_order_acquire);
+        got = LAND_LOAD(land + FLAG(slot, j), memory_order_acquire);
       } while (got != want && ++i < spin_limit);
       const uint stamp = got == want ? tp_stamp(state, land + TRAILER(slot, j), want, spin_limit)
-                                     : SYS_LOAD(land + TRAILER(slot, j), memory_order_acquire);
+                                     : LAND_LOAD(land + TRAILER(slot, j), memory_order_acquire);
       const uint status = got != want ? 1u : (stamp != want ? 2u : 0u);
       if (status != 0u) tp_record(state, status, got, stamp, want, j);
       if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);
@@ -283,10 +283,10 @@ __kernel void tp_sum(__global const float* restrict mine, __global const uint* l
     if (SYS_LOAD(state, memory_order_relaxed) == 0u) {
       uint got = 0u, i = 0u;
       do {
-        got = SYS_LOAD(land + FLAG(slot, j), memory_order_acquire);
+        got = LAND_LOAD(land + FLAG(slot, j), memory_order_acquire);
       } while (got != want && ++i < spin_limit);
       const uint stamp = got == want ? tp_stamp(state, land + TRAILER(slot, j), want, spin_limit)
-                                     : SYS_LOAD(land + TRAILER(slot, j), memory_order_acquire);
+                                     : LAND_LOAD(land + TRAILER(slot, j), memory_order_acquire);
       const uint status = got != want ? 1u : (stamp != want ? 2u : 0u);
       if (status != 0u) tp_record(state, status, got, stamp, want, j);
       if (status == 2u) tp_late(state, land + TRAILER(slot, j), want, spin_limit);
