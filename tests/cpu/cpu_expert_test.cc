@@ -71,7 +71,7 @@ int main() {
   std::printf("expert %zu B (int4 + f16 scales)\n", e.bytes());
 
   int fails = 0;
-  for (unsigned t : {1u, 4u}) fails += check(cpu::Isa::Avx2, e, gu_c, gu_s, dn_c, dn_s, x, t);
+  for (unsigned t : {1u, 4u}) fails += check(cpu::kBaseIsa, e, gu_c, gu_s, dn_c, dn_s, x, t);
   if (cpu::cpu_has_avx512())
     for (unsigned t : {1u, 4u}) fails += check(cpu::Isa::Avx512, e, gu_c, gu_s, dn_c, dn_s, x, t);
   else

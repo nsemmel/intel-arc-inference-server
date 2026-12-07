@@ -34,14 +34,14 @@ double now_us() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  cpu::Isa isa = cpu::Isa::Avx2;
+  cpu::Isa isa = cpu::kBaseIsa;
   int reps = 10;
   bool pin = false, warm = false;
   uint32_t only_m = 0;
   unsigned only_t = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
-    if (a == "--isa" && i + 1 < argc) isa = std::string(argv[++i]) == "avx512" ? cpu::Isa::Avx512 : cpu::Isa::Avx2;
+    if (a == "--isa" && i + 1 < argc) isa = std::string(argv[++i]) == "avx512" ? cpu::Isa::Avx512 : cpu::kBaseIsa;
     else if (a == "--reps" && i + 1 < argc) reps = std::atoi(argv[++i]);
     else if (a == "--m" && i + 1 < argc) only_m = std::atoi(argv[++i]);
     else if (a == "--threads" && i + 1 < argc) only_t = std::atoi(argv[++i]);

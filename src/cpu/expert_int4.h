@@ -66,8 +66,16 @@ class Pool {
 
 enum class Isa { Avx2, Avx512 };
 const char* isa_name(Isa i);
-bool cpu_has_avx512();   // avx512f + avx512bw at run time
-inline Isa best_isa() { return cpu_has_avx512() ? Isa::Avx512 : Isa::Avx2; }
+bool cpu_has_avx512();   // avx512f + avx512bw at run time (never off x86-64)
+// The kernel every CPU of the build's architecture runs: AVX2 on x86-64.
+inline constexpr Isa kBaseIsa = Isa::Avx2;
+inline Isa best_isa() { return cpu_has_avx512() ? Isa::Avx512 : kBaseIsa; }
+// Spin-wait hint: pause on x86.
+inline void cpu_relax() {
+#if defined(__x86_64__)
+  __builtin_ia32_pause();
+#endif
+}
 
 // Scratch for one call: x as fp32 [M][hidden], h [M][inter].
 struct ExpertScratch {

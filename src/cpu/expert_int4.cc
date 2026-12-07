@@ -1,6 +1,8 @@
 #include "cpu/expert_int4.h"
 
+#if defined(__x86_64__)
 #include <immintrin.h>
+#endif
 #include <pthread.h>
 #include <sched.h>
 
@@ -62,7 +64,7 @@ void Pool::worker(unsigned tid) {
     auto idle_since = std::chrono::steady_clock::now();
     while (gen_.load(std::memory_order_acquire) == seen) {
       if (++spins < 4000) {
-        _mm_pause();
+        cpu_relax();
       } else if (std::chrono::steady_clock::now() - idle_since < std::chrono::milliseconds(2)) {
         std::this_thread::yield();
       } else {
@@ -89,7 +91,7 @@ void Pool::run(void (*fn)(void*, unsigned, unsigned), void* ctx) {
   fn(ctx, 0, n_);
   unsigned spins = 0;
   while (done_.load(std::memory_order_acquire) != n_ - 1) {
-    if (++spins < 4000) _mm_pause();
+    if (++spins < 4000) cpu_relax();
     else std::this_thread::yield();
   }
 }
@@ -105,6 +107,7 @@ inline float silu_up(float gate, float up) {
   return common::bf16_to_f32(common::f32_to_bf16(s * u));
 }
 
+#if defined(__x86_64__)
 inline float hsum256(__m256 v) {
   __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
   a = _mm_add_ps(a, _mm_movehl_ps(a, a));
@@ -189,6 +192,8 @@ B70_AVX512 inline void acc_cols_avx512(const uint8_t* q, const uint16_t* s, uint
     for (int m = 0; m < M; ++m) part[c * M + m] = acc[c][m];
 }
 
+#endif
+
 // Columns per pass by rows: M * C accumulators, 8..12 of the 16 ymm registers (the AVX-512 kernel has 32 and keeps the table).
 constexpr int cols_for(int M) { return M == 1 ? 8 : M == 2 ? 4 : M == 3 ? 4 : M <= 6 ? 2 : 1; }
 constexpr uint32_t kBlock = 16;   // columns a thread keeps partial sums for while it walks the K slices
@@ -237,8 +242,10 @@ constexpr uint32_t kBlock = 16;   // columns a thread keeps partial sums for whi
         for (int m = 0; m < M; ++m) out[size_t(m) * N + n + c] = r[c * M + m];                                          \
     }                                                                                                                   \
   }
+#if defined(__x86_64__)
 B70_RANGE(avx2, acc_cols_avx2, __m256, hsum256, )
 B70_RANGE(avx512, acc_cols_avx512, __m512, _mm512_reduce_add_ps, B70_AVX512)
+#endif
 
 #define B70_TABLE(NAME, PH) \
   {NAME##_##PH<1>, NAME##_##PH<2>, NAME##_##PH<3>, NAME##_##PH<4>, NAME##_##PH<5>, NAME##_##PH<6>, NAME##_##PH<7>, NAME##_##PH<8>}
@@ -246,6 +253,7 @@ B70_RANGE(avx512, acc_cols_avx512, __m512, _mm512_reduce_add_ps, B70_AVX512)
 using GuFn = void (*)(const ExpertInt4&, const float*, float*, uint32_t, uint32_t);
 using DnFn = void (*)(const ExpertInt4&, const float*, float*, uint32_t, uint32_t);
 
+#if defined(__x86_64__)
 GuFn gu_fn(Isa isa, uint32_t M) {
   static const GuFn a2[] = B70_TABLE(avx2, gate_up);
   static const GuFn a5[] = B70_TABLE(avx512, gate_up);
@@ -256,6 +264,7 @@ DnFn dn_fn(Isa isa, uint32_t M) {
   static const DnFn a5[] = B70_TABLE(avx512, down);
   return (isa == Isa::Avx512 ? a5 : a2)[M - 1];
 }
+#endif
 
 // The columns go out in chunks from a shared counter, not one static range a thread: the box's cores are shared, and a
 // spinning barrier waits for the slowest thread.
@@ -280,13 +289,18 @@ void run_job(void* p, unsigned, unsigned) {
 
 const char* isa_name(Isa i) { return i == Isa::Avx512 ? "avx512" : "avx2"; }
 bool cpu_has_avx512() {
+#if defined(__x86_64__)
   __builtin_cpu_init();
   return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+#else
+  return false;
+#endif
 }
 
 void expert_forward(const ExpertInt4& e, const uint16_t* x, uint32_t M, float* out, ExpertScratch& sc, Pool* pool, Isa isa) {
   if (M < 1 || M > kMaxRows) throw std::invalid_argument("expert_forward: M must be 1..8");
   if (isa == Isa::Avx512 && !cpu_has_avx512()) throw std::runtime_error("expert_forward: this CPU has no AVX-512");
+  if (isa != Isa::Avx512 && isa != kBaseIsa) throw std::runtime_error("expert_forward: this build has no such kernel");
   const uint32_t hidden = e.hidden(), inter = e.inter();
   sc.x.resize(size_t(M) * hidden);
   sc.h.resize(size_t(M) * inter);
