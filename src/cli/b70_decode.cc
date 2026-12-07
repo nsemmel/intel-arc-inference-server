@@ -1195,8 +1195,8 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--tp-landing expects peer or host, got '" + f.tp_landing + "'");
   if (f.tp_landing == "host" && f.parallel != "tp")
     throw std::runtime_error("--tp-landing host belongs to --parallel tp");
-  if (f.tp_landing == "host" && (inkling || cli::qwen4exp::is_qwen4exp(path)))
-    throw std::runtime_error("--tp-landing host: only Qwen3.8 has the host route so far");
+  if (f.tp_landing == "host" && inkling)
+    throw std::runtime_error("--tp-landing host: Inkling 2 Mini has no host route yet");
   cli::allow_pair_without_peer = f.tp_landing == "host";
   if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
   if (inkling) return run_inkling(path, f);
@@ -1418,6 +1418,7 @@ int run(int argc, char** argv) {
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
     qa.profile = profile;
     qa.seqs = f.max_num_seqs.value;
+    qa.host_landing = f.tp_landing == "host";
     return cli::qwen4exp::run_decode<StdoutToStderr>(qa);
   }
   if (have_layers)

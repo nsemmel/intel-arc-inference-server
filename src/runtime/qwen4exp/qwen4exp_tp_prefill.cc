@@ -163,6 +163,9 @@ void require(bool ok, const std::string& what) {
 }  // namespace
 
 void Qwen4ExpTpEngine::prepare_prefill() {
+  if (opt_.host_landing)
+    throw std::runtime_error("--tp-landing host: the qwen4exp prefill's crossings (copy-engine sends into the other "
+                             "card's VRAM) have no host route yet; run the prompt by decode replays (no --prefill)");
   if (pf_) return;
   const model::Qwen4ExpDesc& d = model_.desc;
   const uint32_t rows = model_.pf_rows;   // the planner's chunk rows (kPfC or kPfCWide)

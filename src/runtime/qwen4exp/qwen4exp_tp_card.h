@@ -29,8 +29,9 @@ namespace runtime::qwen4exp {
 // kVerifyRows rows, the 16-row list's own crossings (`_w`); the head's card (`head`) sizes its decode scratch at one
 // card's widths (the head's layer runs whole there).
 struct Qwen4ExpTpEngine::Card {
+  // `host_land`: the landings in pinned host memory (Q4TpOptions::host_landing), else in this card's VRAM.
   Card(l0::Context& c, const model::Qwen4ExpDesc& one, uint32_t rank, uint32_t max_len, bool mtp = false,
-       bool head = false)
+       bool head = false, bool host_land = false)
       : ctx(c),
         desc(model::q4_tp_card(one, rank)),
         buffers(c, desc, model::Q4Placement::one(desc), 0, max_len, mtp, head ? &one : nullptr, kWideRows,
@@ -42,8 +43,8 @@ struct Qwen4ExpTpEngine::Card {
         ctl(ctl_host.as<Control>()),
         lo{one.hidden, kTpOutSlices, kernels::qwen4exp::tp_out_fold_g(kernels::qwen4exp::shapes(one))},
         lm(tp_moe_layout(one)),
-        land_o(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_o, 4096),
-        land_m(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_m, 4096),
+        land_o(c, host_land ? l0::MemKind::Host : l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_o, 4096),
+        land_m(c, host_land ? l0::MemKind::Host : l0::MemKind::Device, tp_card_sizes(one, mtp, false).land_m, 4096),
         ctr_so(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).ctr_so),
         ctr_fo(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).ctr_fo),
         ctr_sm(c, l0::MemKind::Device, tp_card_sizes(one, mtp, false).ctr_sm),
@@ -61,8 +62,9 @@ struct Qwen4ExpTpEngine::Card {
     ctl_out.close();
     if (mtp) {
       const TpCardSizes s = tp_card_sizes(one, mtp, false);
-      land_ow = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.land_ow, 4096);
-      land_mw = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.land_mw, 4096);
+      const l0::MemKind lk = host_land ? l0::MemKind::Host : l0::MemKind::Device;
+      land_ow = std::make_unique<l0::Mem>(c, lk, s.land_ow, 4096);
+      land_mw = std::make_unique<l0::Mem>(c, lk, s.land_mw, 4096);
       ctr_sow = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.ctr_sow);
       ctr_fow = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.ctr_fow);
       ctr_smw = std::make_unique<l0::Mem>(c, l0::MemKind::Device, s.ctr_smw);
@@ -100,6 +102,8 @@ struct Qwen4ExpTpEngine::Card {
   std::vector<CapturedStep> verify_cpu;
   std::optional<CapturedStep> flush;   // the GDN flush list (the committed rows into the state)
   std::unique_ptr<l0::Mem> dctl;   // runtime::Control, shared: the card without the head's draft winner
+  // host route: the head card's x staged in pinned host memory for the other card's draft step (Q4TpBinding::x_stage)
+  std::unique_ptr<l0::Mem> x_stage;
   // the 16-row list, the 8-row ones (M = 5..8: eight[M - 5]) and their commit list, and the host Controls the commit
   // list reads (the main model's; the head's on its card)
   std::optional<CapturedStep> wide, wide_cpu, wide_commit;   // wide_cpu: with the CPU's hand-offs

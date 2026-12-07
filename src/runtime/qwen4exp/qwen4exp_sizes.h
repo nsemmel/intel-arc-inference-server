@@ -899,6 +899,9 @@ struct TpCardSizes {
   [[=gs::scratch]] size_t slots = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a step's first failure, read after its fence")]] size_t state = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("each draft step writes its winner")]] size_t dctl = 0;
+  // the host route's stage of the head card's x for the other card's draft step (pinned host memory, outside the
+  // device plan): named for the buffers check; the engine sizes it (a hidden row) where it allocates it
+  [[=gs::scratch]] size_t x_stage = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]] size_t land_ow = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("a landing slot is read only in the step that filled it")]] size_t land_mw = 0;
   [[=gs::state, =gs::zero_on_reset, =gs::NotSnapshotted("both cards' counters advance together; a restore keeps them")]] size_t ctr_sow = 0;

@@ -45,10 +45,14 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
                              std::to_string(model_.max_len) + ", the engine asked for " + std::to_string(max_len));
   if (d1.handle() != d0.handle())
     throw std::invalid_argument("runtime::qwen4exp::Qwen4ExpTpEngine: card 1 is not a view of card 0's context");
-  if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0))
+  if (opt_.host_landing && drafter_)
+    throw std::runtime_error("--tp-landing host: the split DFlash drafter reads the head card's control block and "
+                             "readback across the cards, which has no host route yet; use --spec mtp or --spec off");
+  if (!opt_.host_landing && (!d0.can_access_peer(d1) || !d1.can_access_peer(d0)))
     throw std::runtime_error("--parallel tp: the cards cannot access each other's memory (zeDeviceCanAccessPeer is "
                              "false), and each card's all-reduce writes the other's. Peer access needs the P2P-capable "
-                             "kernel and both cards under one root complex (docs/01-hardware.md)");
+                             "kernel and both cards under one root complex (docs/01-hardware.md); or land the "
+                             "crossings in host memory (--tp-landing host)");
   if (opt_.timeout_ms == 0 || opt_.spin_limit == 0)
     throw std::invalid_argument("runtime::qwen4exp::Qwen4ExpTpEngine: the waits need non-zero bounds");
   if (!model_.parts[0].embed) throw std::runtime_error("runtime::qwen4exp::Qwen4ExpTpEngine: no embedding table loaded");
@@ -78,8 +82,8 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
     seqs_.push_back(std::make_unique<Seq>());
     q().index = seq_;
     if (drafter_) drafter_->select(seq_);
-    q().cards[0] = std::make_unique<Card>(d0, d, 0, max_len, spec, false);
-    q().cards[1] = std::make_unique<Card>(d1, d, 1, max_len, spec, mtp);
+    q().cards[0] = std::make_unique<Card>(d0, d, 0, max_len, spec, false, opt_.host_landing);
+    q().cards[1] = std::make_unique<Card>(d1, d, 1, max_len, spec, mtp, opt_.host_landing);
     for (uint32_t r = 0; r < 2 && !pools_.empty(); ++r) {   // its KV in the card's pool, through its page table
       q().cards[r]->buffers.pool = pools_[r].get();
       q().cards[r]->buffers.pages = pools_[r]->table(seq_);
@@ -104,6 +108,11 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
       c0.dctl = std::make_unique<l0::Mem>(d0, l0::MemKind::Shared, tp_card_sizes(d, true, true).dctl);
       for (auto& c : q().cards) c->binding.draft_ready = q().draft_ev->handle();
       c0.binding.peer_x = q().cards[1]->buffers.x.ptr();
+      if (opt_.host_landing) {   // no peer read of x: card 1 stages it in pinned host memory, card 0 copies from there
+        Card& c1 = *q().cards[1];
+        c1.x_stage = std::make_unique<l0::Mem>(d1, l0::MemKind::Host, size_t(d.hidden) * 2, 64);
+        c0.binding.x_stage = c1.binding.x_stage = c1.x_stage->ptr();
+      }
       c0.binding.draft_ctl = c0.dctl->ptr();
     }
     if (spec) wire(q().cards, true);   // the wide-form lists' crossings
@@ -274,6 +283,7 @@ void Qwen4ExpTpEngine::wire(std::array<std::unique_ptr<Card>, 2>& cards, bool wi
       t->state = c.state.ptr();   // one record of the first failure
       t->spin_limit = opt_.spin_limit;
       t->vocab_used = c.desc.vocab_used;
+      t->land_host = opt_.host_landing;
     }
     c.binding.link = &c.link;
     c.binding.moe = &c.moe;
@@ -1405,7 +1415,7 @@ void Qwen4ExpTpEngine::build_rows() {
   for (uint32_t g = 0; g < (group1_ ? 2u : 1u); ++g) {
     RowGroup& gr = groups_[g];
     for (uint32_t r = 0; r < 2; ++r) {
-      gr.cards[r] = std::make_unique<Card>(seqs_[0]->cards[r]->ctx, d, r, max_len_, true, false);
+      gr.cards[r] = std::make_unique<Card>(seqs_[0]->cards[r]->ctx, d, r, max_len_, true, false, opt_.host_landing);
       // its KV is the pool's, as a request card's (the list's attention reads each run's own pages)
       gr.cards[r]->buffers.pool = pools_[r].get();
       gr.cards[r]->buffers.pages = pools_[r]->table(0);

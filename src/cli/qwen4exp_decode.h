@@ -130,6 +130,7 @@ struct DecodeArgs {
   runtime::PrefillBackend pp_backend = runtime::PrefillBackend::L0;
   // What else was asked for, for the refusals.
   bool mtp = false, kv8 = false, profile = false;
+  bool host_landing = false;    // --tp-landing host: the TP crossings through pinned host memory (no peer access)
   // b70-serve's --spec mtp / --spec loads the MTP head - the planner (settle) then carries its weights, its
   // buffers and the verify rows (runtime::qwen4exp::plan(..., mtp)). b70-decode never sets it.
   bool load_mtp = false;
@@ -907,7 +908,9 @@ int run_decode_tp(const DecodeArgs& a, const model::Qwen4ExpDesc& full) {
   model.mixer_slab_bytes = s.mixer_slab_bytes;
   model.hc_slab_bytes = s.hc_slab_bytes;
   model.desc.seqs = s.desc.seqs;   // --max-num-seqs: the requests' state the plan counted
-  runtime::qwen4exp::Qwen4ExpTpEngine eng(*c0, *c1, std::move(model), s.max_len, {}, a.host_experts);
+  runtime::qwen4exp::Qwen4ExpTpEngine eng(*c0, *c1, std::move(model), s.max_len,
+                                          runtime::qwen4exp::Q4TpOptions{.host_landing = a.host_landing},
+                                          a.host_experts);
   eng.check_ple_ids(!a.bench);   // a small copy a step: off the timed bench
   std::print(stderr, "engine: {}, --parallel tp, {:d} launches a token a card, max_len {:d}; {:d} expert "
              "block words read back through the tables\n", model_name(a.path), eng.launches(0), eng.max_len(), eng.expert_words_checked());
