@@ -45,15 +45,16 @@ namespace runtime::inkling2 {
 // batched draft).
 class TpEngine {
  public:
-  // card1 is a view of card0's context; throws unless each card can write the other's memory.
+  // card1 is a view of card0's context. Without `host_landing` it throws unless each card can write the other's
+  // memory; with it, every crossing lands in pinned host memory (the host route, for cards without peer access).
   TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len,
-           bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false,
+           bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false, bool host_landing = false,
            uint32_t timeout_ms = 30000, uint32_t prefill_timeout_ms = 120000)
       pre(prefill_rows <= kPrefillRows)
       pre(!int8_pass || kv8);
   // Several requests on the cards' KV page pools (tp_pool_that_fits): pool.seqs requests, each up to pool.cap.
   TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, const PoolShape& pool,
-           bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false,
+           bool draft, uint32_t prefill_rows = 0, bool kv8 = false, bool int8_pass = false, bool host_landing = false,
            uint32_t timeout_ms = 30000, uint32_t prefill_timeout_ms = 120000)
       pre(pool.seqs >= 2 && pool.seqs <= kMaxTpSeqs && prefill_rows <= kPrefillRows)
       pre(!int8_pass || kv8);
@@ -164,8 +165,8 @@ class TpEngine {
   }
   // the pool form's constructor and today's: max_len, or the pool (seqs 0: one request)
   TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint, uint32_t max_len,
-           const PoolShape& pool, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass, uint32_t timeout_ms,
-           uint32_t prefill_timeout_ms);
+           const PoolShape& pool, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass, bool host_landing,
+           uint32_t timeout_ms, uint32_t prefill_timeout_ms);
   // Each card's snapshot runs in the host order: f(card, tensor, run, again). Card 1's runs of the replicated tensors
   // are left out (`both`: given too, as `again` after card 0's run of the same bytes - a load writes them twice).
   template <class F>
@@ -174,6 +175,7 @@ class TpEngine {
   std::array<std::unique_ptr<TpWeights>, 2> split_;
   std::array<std::unique_ptr<Engine>, 2> cards_;
   const uint32_t prefill_rows_;
+  const bool host_landing_;   // the host route (no peer access): landings in host memory
   const uint64_t timeout_ns_, prefill_timeout_ns_;
   std::array<std::unique_ptr<l0::Fence>, 2> fences_;
   // each card's crossing state words in host memory, copied there at the end of every list run() submits (the host
@@ -203,6 +205,11 @@ class TpEngine {
   // The prompt pass's lists (engine members: their events outlive each prompt and are host-reset by the next) and
   // its events, grown to the longest prompt.
   std::array<std::unique_ptr<l0::CmdList>, 2> compute_, copy_;
+  // The host route's prompt-pass stages (pinned host, allocated at the first prompt pass): [card][lane][kind], kind
+  // 0 the landing, 1 inputs, 2 draft_taps - each the size of the lane's own buffer of that name. A card's sends copy
+  // into its own stage at the offsets they would have written in the peer's buffer; the peer pulls from there.
+  std::array<std::array<std::array<std::unique_ptr<l0::Mem>, 3>, 2>, 2> stage_;
+  std::byte* stage(uint32_t r, uint32_t lane, uint32_t kind);
   std::unique_ptr<l0::SyncEventPool> chunk_events_;
   // Inside a mid-prompt hook: the shadow save_state reads (0 or 1) and the block end it holds; save_kv's copies go on
   // each card's copy engine (Engine::kv_store_) beside the next chunks and are joined before prefill() returns.

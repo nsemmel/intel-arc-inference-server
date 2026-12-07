@@ -966,7 +966,7 @@ int run_inkling(const std::string& path, const Flags& f) {
   std::optional<runtime::inkling2::PpEngine> two;
   std::optional<runtime::inkling2::TpEngine> split;
   if (tp) {
-    split.emplace(ctx, *ctx1, checkpoint, length.value, draft, planned_chunk, kv8, int8_pass);
+    split.emplace(ctx, *ctx1, checkpoint, length.value, draft, planned_chunk, kv8, int8_pass, f.tp_landing == "host");
     for (uint32_t i = 0; i < 2; ++i)
       std::print(stderr, "{}\n", runtime::format_memory(("Inkling tp, card " + std::to_string(i)).c_str(),
                                                          split->memory(i), i ? ctx1->memory_bytes() : card));
@@ -1195,8 +1195,6 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--tp-landing expects peer or host, got '" + f.tp_landing + "'");
   if (f.tp_landing == "host" && f.parallel != "tp")
     throw std::runtime_error("--tp-landing host belongs to --parallel tp");
-  if (f.tp_landing == "host" && inkling)
-    throw std::runtime_error("--tp-landing host: Inkling 2 Mini has no host route yet");
   cli::allow_pair_without_peer = f.tp_landing == "host";
   if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
   if (inkling) return run_inkling(path, f);

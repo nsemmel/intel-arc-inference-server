@@ -260,8 +260,7 @@ struct Flags {
   std::string parallel = "auto";
   [[=Help("peer|host", "--parallel tp: where a crossing lands. peer (the default): the other\n"
                        "card's VRAM (needs peer access); host: pinned host memory both cards\n"
-                       "reach, for cards without peer access. Qwen3.8 and the Qwen4 family so\n"
-                       "far; not for pp.")]]
+                       "reach, for cards without peer access. Not for pp.")]]
   std::string tp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N) (auto: the split whose heavier card\n"
                     "holds the fewest bytes). An override, for experiments; it implies pp.")]]
@@ -830,7 +829,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
         if (draft)
           set_depth_costs(checkpoint.dflash() ? std::span<const ri::DepthCost>(ri::kTpDflashCosts)
                                               : std::span<const ri::DepthCost>(ri::kTpCosts));
-        ri::TpEngine engine(d0, c1, checkpoint, pool, draft, ri::kPrefillRows, kv8, int8_pass);
+        ri::TpEngine engine(d0, c1, checkpoint, pool, draft, ri::kPrefillRows, kv8, int8_pass, f.tp_landing == "host");
         for (uint32_t i = 0; i < 2; ++i)
           std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                              i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -884,7 +883,13 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     if (draft)
       set_depth_costs(checkpoint.dflash() ? (is_tp ? std::span<const ri::DepthCost>(ri::kTpDflashCosts) : ri::kPpDflashCosts)
                                           : is_tp ? std::span<const ri::DepthCost>(ri::kTpCosts) : ri::kPpCosts);
-    E engine(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass);
+    E engine = [&] {
+      if constexpr (std::is_same_v<E, ri::TpEngine>) {   // the host route reaches tp only (pp keeps its peer check)
+        return E(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass, f.tp_landing == "host");
+      } else {
+        return E(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass);
+      }
+    }();
     for (uint32_t i = 0; i < 2; ++i)
       std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                          i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -2427,8 +2432,6 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--tp-landing expects peer or host, got '" + f.tp_landing + "'");
   if (f.tp_landing == "host" && f.parallel != "tp")
     throw std::runtime_error("--tp-landing host belongs to --parallel tp");
-  if (f.tp_landing == "host" && cli::inkling2::is_inkling2(path))
-    throw std::runtime_error("--tp-landing host: Inkling 2 Mini has no host route yet");
   cli::allow_pair_without_peer = f.parallel == "replica" || f.tp_landing == "host";
   if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,

@@ -72,11 +72,18 @@ ScratchBuffers::ScratchBuffers(l0::Context& ctx, const ScratchSizes& s) { alloca
 DraftBuffers::DraftBuffers(l0::Context& ctx, const DraftSizes& s) { allocate(ctx, *this, s); }
 PrefillBuffers::PrefillBuffers(l0::Context& ctx, const PrefillSizes& s) { allocate(ctx, *this, s); }
 HandoffBuffers::HandoffBuffers(l0::Context& ctx, const HandoffSizes& s) { allocate(ctx, *this, s); }
-TpBuffers::TpBuffers(l0::Context& ctx, const TpSizes& s) { allocate(ctx, *this, s); }
+TpBuffers::TpBuffers(l0::Context& ctx, const TpSizes& s, bool host_landing) {
+  TpSizes rest = s;
+  if (host_landing) rest.tp_landing = rest.tp_landing_wide = 0;
+  allocate(ctx, *this, rest);
+  if (!host_landing) return;
+  tp_landing = std::make_unique<Mem>(ctx, MemKind::Host, s.tp_landing, 4096);
+  if (s.tp_landing_wide) tp_landing_wide = std::make_unique<Mem>(ctx, MemKind::Host, s.tp_landing_wide, 4096);
+}
 
-Buffers::Buffers(l0::Context& ctx, const Sizes& s, const L& layout, const StageShare& share)
+Buffers::Buffers(l0::Context& ctx, const Sizes& s, const L& layout, const StageShare& share, bool tp_host)
     : persistent(ctx, checked(ctx, s, layout, share)), scratch(ctx, s.scratch), draft(ctx, s.draft),
-      prefill(ctx, s.prefill), prefill_b(ctx, s.prefill_b), handoff(ctx, s.handoff), tp(ctx, s.tp) {
+      prefill(ctx, s.prefill), prefill_b(ctx, s.prefill_b), handoff(ctx, s.handoff), tp(ctx, s.tp, tp_host) {
   weights.model = std::make_unique<Mem>(ctx, MemKind::Device, s.weights.model);
   for (uint32_t l = 0; l < weights.layers.size(); ++l)
     if (share.layers[l]) weights.layers[l] = std::make_unique<Mem>(ctx, MemKind::Device, layout.bytes[L::kFirstLayer + l]);

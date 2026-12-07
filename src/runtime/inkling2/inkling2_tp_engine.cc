@@ -22,25 +22,25 @@ bool replicated(SnapTensor t) {
 }  // namespace
 
 TpEngine::TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint,
-                   uint32_t max_len, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass, uint32_t timeout_ms,
-                   uint32_t prefill_timeout_ms)
-    : TpEngine(card0, card1, checkpoint, max_len, PoolShape{}, draft, prefill_rows, kv8, int8_pass, timeout_ms,
-               prefill_timeout_ms) {}
+                   uint32_t max_len, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass, bool host_landing,
+                   uint32_t timeout_ms, uint32_t prefill_timeout_ms)
+    : TpEngine(card0, card1, checkpoint, max_len, PoolShape{}, draft, prefill_rows, kv8, int8_pass, host_landing,
+               timeout_ms, prefill_timeout_ms) {}
 
 TpEngine::TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint,
                    const PoolShape& pool, bool draft, uint32_t prefill_rows, bool kv8, bool int8_pass,
-                   uint32_t timeout_ms, uint32_t prefill_timeout_ms)
-    : TpEngine(card0, card1, checkpoint, pool.cap, pool, draft, prefill_rows, kv8, int8_pass, timeout_ms,
+                   bool host_landing, uint32_t timeout_ms, uint32_t prefill_timeout_ms)
+    : TpEngine(card0, card1, checkpoint, pool.cap, pool, draft, prefill_rows, kv8, int8_pass, host_landing, timeout_ms,
                prefill_timeout_ms) {}
 
 TpEngine::TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling2Checkpoint& checkpoint,
                    uint32_t max_len, const PoolShape& pool, bool draft, uint32_t prefill_rows, bool kv8,
-                   bool int8_pass, uint32_t timeout_ms, uint32_t prefill_timeout_ms)
-    : prefill_rows_(prefill_rows), timeout_ns_(uint64_t(timeout_ms) * 1000000),
+                   bool int8_pass, bool host_landing, uint32_t timeout_ms, uint32_t prefill_timeout_ms)
+    : prefill_rows_(prefill_rows), host_landing_(host_landing), timeout_ns_(uint64_t(timeout_ms) * 1000000),
       prefill_timeout_ns_(uint64_t(prefill_timeout_ms) * 1000000), pool_(pool) {
   if (card1.handle() != card0.handle())
     throw std::invalid_argument("Inkling tp: card 1 is not a view of card 0's Level Zero context");
-  if (!card0.can_access_peer(card1) || !card1.can_access_peer(card0))
+  if (!host_landing && (!card0.can_access_peer(card1) || !card1.can_access_peer(card0)))
     throw std::runtime_error("--parallel tp: the cards cannot write each other's memory (zeDeviceCanAccessPeer is "
                              "false), and every all-reduce does. Peer access needs the P2P-capable kernel and both "
                              "cards under one root complex (docs/01-hardware.md)");
@@ -48,7 +48,7 @@ TpEngine::TpEngine(l0::Context& card0, l0::Context& card1, const loader::Inkling
   for (uint32_t r = 0; r < 2; ++r) {
     split_[r] = std::make_unique<TpWeights>(tp_weights(checkpoint.desc(), checkpoint.layout(), r));
     cards_[r].reset(new Engine(*ctx[r], checkpoint, max_len, draft, prefill_rows, kv8, int8_pass, Stage{},
-                               split_[r]->layout, Tp{r, 2}, pool));
+                               split_[r]->layout, Tp{r, 2, host_landing}, pool));
   }
   const std::array<std::pair<l0::Context*, Buffers*>, 2> both{{{&card0, &cards_[0]->buffers_},
                                                                {&card1, &cards_[1]->buffers_}}};
@@ -80,11 +80,13 @@ TpEngine::~TpEngine() {   // never free buffers under a running list (a crossing
 
 MemoryComponents TpEngine::memory(uint32_t i) const {
   const Engine& e = *cards_[i];
-  if (pool_.seqs > 1)
-    return pool_sizes(e.desc_, e.weights_, pool_, e.buffers_.weights.draft != nullptr, e.prefill_rows_, e.kv8_,
-                      e.int8_pass_, e.tp_).memory();
-  return sizes(e.desc_, e.weights_, e.max_len_, e.buffers_.weights.draft != nullptr, e.prefill_rows_, e.kv8_,
-               e.int8_pass_, e.stage_, e.tp_).memory();
+  const Sizes s = pool_.seqs > 1 ? pool_sizes(e.desc_, e.weights_, pool_, e.buffers_.weights.draft != nullptr,
+                                              e.prefill_rows_, e.kv8_, e.int8_pass_, e.tp_)
+                                 : sizes(e.desc_, e.weights_, e.max_len_, e.buffers_.weights.draft != nullptr,
+                                         e.prefill_rows_, e.kv8_, e.int8_pass_, e.stage_, e.tp_);
+  MemoryComponents m = s.memory();
+  if (host_landing_) m.decode_state -= s.tp.tp_landing + s.tp.tp_landing_wide;   // in pinned host memory
+  return m;
 }
 
 void TpEngine::reset() {

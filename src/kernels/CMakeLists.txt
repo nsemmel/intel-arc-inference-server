@@ -5258,6 +5258,7 @@ foreach(M RANGE 1 8)
     b70_variant(inkling2 ROLE tp_cross ${M} ${R} 9 NAME tp_cross_M${M}_K2304_G9_S1_X_R${R}_sum${wire}
                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tp.cl
                 DEFINES TP_CROSS=1 M=${M} K=2304 FOLD_G=9 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 ${wire_def})
+    add_tp_land_host_twin(tp_cross_M${M}_K2304_G9_S1_X_R${R}_sum${wire})
   endforeach()
 endforeach()
 
@@ -5284,6 +5285,7 @@ foreach(M RANGE 9 16)
     b70_variant(inkling2 ROLE tp_cross ${M} ${R} 9 NAME tp_cross_M${M}_K2304_G9_S1_X_R${R}_sum_BF16_W16
                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tp.cl
                 DEFINES TP_CROSS=1 M=${M} K=2304 FOLD_G=9 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_WIRE_BF16=1 TP_MROWS=16)
+    add_tp_land_host_twin(tp_cross_M${M}_K2304_G9_S1_X_R${R}_sum_BF16_W16)
   endforeach()
 endforeach()
 b70_variant(inkling2 ROLE tp_prep NAME ink_prep_Q12KV4_D128_REL16_FUSED
