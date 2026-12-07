@@ -42,6 +42,7 @@ struct TpServe {
   cli::dflash::Args dflash;   // --spec dflash, the drafter split over both cards
   bool dflash_lookup = false;   // lookup inside DFlash (policy under TP)
   uint32_t max_num_seqs = 1;    // above 1: the requests on one KV page pool over both cards
+  bool host_landing = false;    // --tp-landing host: the crossings through pinned host memory (no peer access needed)
 };
 
 struct TpPair {
@@ -54,15 +55,15 @@ struct TpPair {
   std::unique_ptr<cli::pp::PipelineEngineAdapterT<runtime::TpEngine>> adapter;
   std::unique_ptr<cli::TpSlotsEngine> slots_engine;   // several requests; null with one
 
-  // `d0` and `d1`: the pair's cards (peer access both ways, checked here). `vocab_used`: the tokenizer's; `hooked`: the
+  // `d0` and `d1`: the pair's cards (peer access both ways unless TpServe::host_landing, checked here). `vocab_used`: the tokenizer's; `hooked`: the
   // prefix cache is on; `tag`: said before the pair's own lines ("" for the only pair).
   TpPair(l0::Context& d0, l0::Context& d1, const TpServe& a, uint32_t vocab_used, bool hooked,
          const std::string& tag) {
-    if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0))
+    if (!a.host_landing && (!d0.can_access_peer(d1) || !d1.can_access_peer(d0)))
       throw std::runtime_error(
           "--parallel tp: the cards cannot access each other's memory (zeDeviceCanAccessPeer 0 -> 1 and 1 -> 0), and "
           "every crossing writes the other card's VRAM. Peer access needs the P2P-capable kernel and both cards under "
-          "one root complex (docs/01-hardware.md)");
+          "one root complex (docs/01-hardware.md); --tp-landing host crosses through host memory instead");
     const bool head = a.mtp_k > 0;
     const model::TpCrossing crossing = runtime::kTpDefaultCrossing;
     runtime::PrefillPath path;
@@ -152,7 +153,7 @@ struct TpPair {
           std::array<l0::Context*, 2>{&d0, &d1}, std::move(halves->halves), len, a.dflash.max_k,
           runtime::CaptureOptions{}, pool.pages != 0 ? a.max_num_seqs : 1);
     engine = std::make_unique<runtime::TpEngine>(
-        d0, d1, std::move(cards), len, runtime::TpOptions{}, a.kv_cache, drafter.get(),
+        d0, d1, std::move(cards), len, runtime::TpOptions{.host_landing = a.host_landing}, a.kv_cache, drafter.get(),
         pool.pages != 0 ? std::vector<uint32_t>(a.max_num_seqs, pool.cap) : std::vector<uint32_t>{}, pool.pages);
     if (drafter) drafter->attach(*engine);
     layout = pool.pages != 0 ? std::to_string(pool.seqs) + " sharing " + std::to_string(pool.pages) +

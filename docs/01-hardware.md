@@ -38,7 +38,7 @@ The maximum core clock is 2.8 GHz over 32 Xe-cores. The matrix-engine section be
 ## Arc Pro B65
 
 The Arc Pro B65 runs the B70's kernel binaries with the same grid sizes. This engine has yet to be tested
-on a B65. Two visible cards must be the same model, and have peer access in both directions except under `--parallel replica`. To use a single
+on a B65. Two visible cards must be the same model, and have peer access in both directions, except under `--parallel replica` and `--parallel tp --tp-landing host`. To use a single
 card in a mixed system, select it with `ZE_AFFINITY_MASK`.
 
 ## Memory bandwidth
@@ -209,6 +209,13 @@ which crosses nothing between the cards. The other two-card modes use it:
   other card's memory every layer;
 - pipeline parallel (the layers split between the cards): the first card copies the hidden state into the second
   card's memory once per step, ordered by a cross-device event.
+
+Tensor parallel also runs without peer access, on the host route: `--parallel tp --tp-landing host`. Use it where
+the root complex does not route peer-to-peer between the cards' ports, such as an Ampere Altra's. Each card's half
+then lands in pinned host memory that both cards reach, read with uncached loads
+([04-architecture.md](04-architecture.md#how-the-two-cards-stay-in-step-under-tensor-parallel)), and the prompt pass
+crosses in two copies through pinned host stages. Both cards map these allocations, and each stays well under the
+4 GiB limit below. `pp` has no host route and still needs peer access.
 
 The BAR is the window through which the host or the other card reaches a card's memory. A firmware resizable-BAR
 setting may cap it at 16 GB per card; the `xe` kernel driver resizes both cards' BARs to the full 32 GB when it loads.

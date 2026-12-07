@@ -253,11 +253,15 @@ struct Flags {
                "exactly what it is alone; Qwen3.8's --spec dflash: a drafter on each card,\n"
                "--max-num-seqs 2.\n"
                "tp (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini): every layer split\n"
-               "over both cards (needs peer access) - one request at a time, faster (the Qwen4\n"
-               "family: or --max-num-seqs 2 to 4); --spec auto / mtp / dflash.\n"
+               "over both cards (needs peer access, or --tp-landing host) - one request at a time,\n"
+               "faster (the Qwen4 family: or --max-num-seqs 2 to 4); --spec auto / mtp / dflash.\n"
                "replica-tp / replica-pp (four cards): two pairs of cards behind one server, each pair\n"
                "tp (every model but Kolibri-1) or pp (the Qwen4 family) - --max-num-seqs up to 16.")]]
   std::string parallel = "auto";
+  [[=Help("peer|host", "--parallel tp: where a crossing lands. peer (the default): the other\n"
+                       "card's VRAM (needs peer access); host: pinned host memory both cards\n"
+                       "reach, for cards without peer access. Qwen3.8 so far; not for pp.")]]
+  std::string tp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N) (auto: the split whose heavier card\n"
                     "holds the fewest bytes). An override, for experiments; it implies pp.")]]
   Arg<std::string> pipeline_split{"auto"};
@@ -2416,7 +2420,15 @@ int run(int argc, char** argv) {
                  recorder.sessions(), recorder.recording_bytes() / 1e6);
     }
   }
-  cli::allow_pair_without_peer = f.parallel == "replica";
+  // --tp-landing, before any family's dispatch (each opens the two-card gate)
+  if (f.tp_landing != "peer" && f.tp_landing != "host")
+    throw std::runtime_error("--tp-landing expects peer or host, got '" + f.tp_landing + "'");
+  if (f.tp_landing == "host" && f.parallel != "tp")
+    throw std::runtime_error("--tp-landing host belongs to --parallel tp");
+  if (f.tp_landing == "host" && (cli::inkling2::is_inkling2(path) || cli::qwen4exp::is_qwen4exp(path)))
+    throw std::runtime_error("--tp-landing host: only Qwen3.8 has the host route so far");
+  cli::allow_pair_without_peer = f.parallel == "replica" || f.tp_landing == "host";
+  if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
   // replica) - dispatched before the Qwen family's.
   if (cli::inkling2::is_inkling2(path)) {
@@ -2823,6 +2835,7 @@ int run(int argc, char** argv) {
     ts.prefix_cache_gb = prefix_cache_gb;
     ts.eos = eos;
     ts.dflash = dflash;
+    ts.host_landing = f.tp_landing == "host";
     ts.dflash_lookup = spec.kind == cli::SpecKind::DFlash;
     ts.max_num_seqs = max_num_seqs;
     if (pipe.pairs()) return serve_tp_pairs(ts, hw.pairs, options, tokenizer, chat_template);
