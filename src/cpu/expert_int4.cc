@@ -66,8 +66,12 @@ void Pool::worker(unsigned tid) {
       } else if (std::chrono::steady_clock::now() - idle_since < std::chrono::milliseconds(2)) {
         std::this_thread::yield();
       } else {
-        sleepers_.fetch_add(1, std::memory_order_acq_rel);
-        gen_.wait(seen, std::memory_order_acquire);
+        // This increment and the gen_ check inside wait(), against run()'s gen_ increment and sleepers_ check, are the
+        // store-buffering pattern: each side writes one atomic, then reads the other. Only seq_cst on all four rules
+        // out both reads seeing the old value. With less, the worker can sleep on a posted job while run() spins on
+        // done_. x86's locked RMWs hide this; an RCpc acquire (LDAPR, armv8.3+) does not.
+        sleepers_.fetch_add(1, std::memory_order_seq_cst);
+        gen_.wait(seen, std::memory_order_seq_cst);
         sleepers_.fetch_sub(1, std::memory_order_acq_rel);
         spins = 0;
         idle_since = std::chrono::steady_clock::now();
@@ -84,8 +88,8 @@ void Pool::run(void (*fn)(void*, unsigned, unsigned), void* ctx) {
   fn_ = fn;
   ctx_ = ctx;
   done_.store(0, std::memory_order_relaxed);
-  gen_.fetch_add(1, std::memory_order_release);
-  if (sleepers_.load(std::memory_order_acquire)) gen_.notify_all();
+  gen_.fetch_add(1, std::memory_order_seq_cst);   // seq_cst: see worker()
+  if (sleepers_.load(std::memory_order_seq_cst)) gen_.notify_all();
   fn(ctx, 0, n_);
   unsigned spins = 0;
   while (done_.load(std::memory_order_acquire) != n_ - 1) {
