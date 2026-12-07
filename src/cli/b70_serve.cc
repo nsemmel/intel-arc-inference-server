@@ -260,7 +260,8 @@ struct Flags {
   std::string parallel = "auto";
   [[=Help("peer|host", "--parallel tp: where a crossing lands. peer (the default): the other\n"
                        "card's VRAM (needs peer access); host: pinned host memory both cards\n"
-                       "reach, for cards without peer access. Qwen3.8 so far; not for pp.")]]
+                       "reach, for cards without peer access. Qwen3.8 and the Qwen4 family so\n"
+                       "far; not for pp.")]]
   std::string tp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N) (auto: the split whose heavier card\n"
                     "holds the fewest bytes). An override, for experiments; it implies pp.")]]
@@ -1443,8 +1444,9 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     drafter.emplace(ctx, model, da.pipe.tp(), std::move(w), s.max_len, a.dflash.max_k);
   }
   if (da.pipe.tp()) {   // tensor parallel - every layer's half on each card (Qwen4ExpTpEngine)
-    runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len, {}, da.host_experts,
-                                               drafter ? &drafter->d : nullptr);
+    runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len,
+                                               runtime::qwen4exp::Q4TpOptions{.host_landing = da.host_landing},
+                                               da.host_experts, drafter ? &drafter->d : nullptr);
     if (drafter) drafter->attach(engine, ctx, s.max_len);
     engine.prepare_prefill();   // both cards' prefill scratch and the binaries' check at load, not in a request
     using Q4TpAdapter = cli::pp::PipelineEngineAdapterT<runtime::qwen4exp::Qwen4ExpTpEngine>;
@@ -2425,8 +2427,8 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--tp-landing expects peer or host, got '" + f.tp_landing + "'");
   if (f.tp_landing == "host" && f.parallel != "tp")
     throw std::runtime_error("--tp-landing host belongs to --parallel tp");
-  if (f.tp_landing == "host" && (cli::inkling2::is_inkling2(path) || cli::qwen4exp::is_qwen4exp(path)))
-    throw std::runtime_error("--tp-landing host: only Qwen3.8 has the host route so far");
+  if (f.tp_landing == "host" && cli::inkling2::is_inkling2(path))
+    throw std::runtime_error("--tp-landing host: Inkling 2 Mini has no host route yet");
   cli::allow_pair_without_peer = f.parallel == "replica" || f.tp_landing == "host";
   if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
@@ -2739,6 +2741,7 @@ int run(int argc, char** argv) {
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
+    qa.host_landing = f.tp_landing == "host";
     qs.mtp_k = mtp_k;       // the deepest K; the server picks each iteration's (options.mtp_adaptive)
     qs.dflash = dflash;     // --spec dflash: the drafter in place of the head
     qa.load_mtp = qs.loads_head();
