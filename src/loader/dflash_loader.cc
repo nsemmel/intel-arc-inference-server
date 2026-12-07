@@ -82,13 +82,15 @@ DFlashWeights load_drafter(l0::Context& ctx, const std::string& snapshot_or_repo
   return w;
 }
 
-std::shared_ptr<const DeviceWeight> candidate_head2(l0::Context& ctx, const DeviceWeight& int8_head, size_t& bytes) {
+std::shared_ptr<const DeviceWeight> candidate_head2(l0::Context& ctx, const DeviceWeight& int8_head, size_t& bytes,
+                                                    l0::Context* head_ctx) {
   if (int8_head.kind != model::WeightKind::Int8) throw std::runtime_error("candidate_head2: the head is not int8");
   l0::CmdList imm = l0::CmdList::immediate(ctx);
+  l0::CmdList read = l0::CmdList::immediate(head_ctx ? *head_ctx : ctx);   // on the head's own card
   l0::Mem rows(ctx, l0::MemKind::Host, int8_head.mem.size());
   std::vector<float> scales(int8_head.shape.N);
-  imm.copy(rows.ptr(), int8_head.mem.ptr(), rows.size());
-  imm.copy(scales.data(), int8_head.scales->ptr(), scales.size() * 4);
+  read.copy(rows.ptr(), int8_head.mem.ptr(), rows.size());
+  read.copy(scales.data(), int8_head.scales->ptr(), scales.size() * 4);
   return upload_linear_u(
       ctx, imm, dflash_candidate_head2(rows.as<int8_t>(), scales.data(), int8_head.shape.K, int8_head.shape.N), bytes);
 }

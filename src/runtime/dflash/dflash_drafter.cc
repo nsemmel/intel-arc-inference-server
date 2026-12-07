@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -259,7 +260,7 @@ void DFlashDrafter::attach_sessions(l0::Context& ctx, const DFlashTarget& target
 
 void DFlashDrafter::attach_split(l0::Context& layers, l0::Context& head, const DFlashTarget& target,
                                  const std::vector<const l0::Mem*>& layers_control,
-                                 const std::vector<const l0::Mem*>& head_control, uint32_t max_len) {
+                                 const std::vector<const l0::Mem*>& head_control, uint32_t max_len, bool host) {
   require(draft_ == nullptr, "attach() twice");
   require(w_.candidate_head && w_.desc.v2() && w_.sel_proj && w_.pred && w_.succ,
           "the split draft is a DFlash 2 drafter with the candidate head");
@@ -268,9 +269,17 @@ void DFlashDrafter::attach_split(l0::Context& layers, l0::Context& head, const D
   require(max_len == b_.max_len, "the target's max_len " + std::to_string(max_len) +
                                      " is not the drafter's buffers' " + std::to_string(b_.max_len));
   l0::CmdList imm = l0::CmdList::immediate(head);
+  std::optional<l0::CmdList> imm0;   // the host route's: the layers' card's copies out
+  if (host) imm0.emplace(l0::CmdList::immediate(layers));
   const auto moved = [&](const l0::Mem& m) {   // a copy on the head's card (the layers' card's freed by the caller)
     auto c = std::make_unique<l0::Mem>(head, l0::MemKind::Device, m.size());
-    imm.copy(c->ptr(), m.ptr(), m.size());
+    if (host) {   // through host memory: the layers' card copies out, the head's card copies in
+      l0::Mem bounce(layers, l0::MemKind::Host, m.size());
+      imm0->copy(bounce.ptr(), m.ptr(), m.size());
+      imm.copy(c->ptr(), bounce.ptr(), m.size());
+    } else {
+      imm.copy(c->ptr(), m.ptr(), m.size());
+    }
     return c;
   };
   auto sel = std::make_unique<loader::DeviceWeight>(loader::DeviceWeight{
@@ -281,7 +290,27 @@ void DFlashDrafter::attach_split(l0::Context& layers, l0::Context& head, const D
   w_.succ = moved(*w_.succ);
   for (const l0::Mem* m : {&b_.x, b_.candidate.get(), &b_.cand, &b_.unary, b_.hid.get()})
     head_mem_.push_back(std::make_unique<l0::Mem>(head, l0::MemKind::Device, m->size()));
-  hs_ = {head_mem_[0].get(), head_mem_[1].get(), head_mem_[2].get(), head_mem_[3].get(), head_mem_[4].get()};
+  hs_ = DFlashHeadSide{};
+  hs_.x = head_mem_[0].get();
+  hs_.candidate = head_mem_[1].get();
+  hs_.cand = head_mem_[2].get();
+  hs_.unary = head_mem_[3].get();
+  hs_.hid = head_mem_[4].get();
+  if (host) {   // the stages of x and the candidates, and each session's control block and readback on the head's card
+    head_mem_.push_back(std::make_unique<l0::Mem>(head, l0::MemKind::Host, b_.x.size()));
+    hs_.x_stage = head_mem_.back().get();
+    head_mem_.push_back(std::make_unique<l0::Mem>(head, l0::MemKind::Host, b_.candidate->size()));
+    hs_.candidate_stage = head_mem_.back().get();
+    for (uint32_t q = 0; q < sessions(); ++q) {
+      DFlashBuffers::Session s = b_.session(q);
+      require(s.dctl_host && s.out_host, "the split draft over the host route needs the sessions' host copies");
+      head_mem_.push_back(std::make_unique<l0::Mem>(head, l0::MemKind::Device, s.dctl->size()));
+      s.dctl = head_mem_.back().get();
+      head_mem_.push_back(std::make_unique<l0::Mem>(head, l0::MemKind::Device, s.out->size()));
+      s.out = head_mem_.back().get();
+      hs_.sessions.push_back(s);
+    }
+  }
   draft_ = std::make_unique<CapturedStep>(build_dflash_draft_layers(layers, w_, target, b_, *layers_control[0], hs_));
   head_ = std::make_unique<CapturedStep>(build_dflash_draft_head(head, w_, target, b_, *head_control[0], hs_));
   for (uint32_t q = 1; q < sessions(); ++q) {

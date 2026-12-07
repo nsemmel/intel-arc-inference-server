@@ -164,6 +164,19 @@ void require(bool ok, const std::string& what) {
 }
 }  // namespace
 
+void Qwen4ExpTpEngine::df_taps_to_card0(void* local, const void* staging, size_t bytes,
+                                        ze_command_list_handle_t card1_bcs, uint64_t tmo) {
+  void* const dst = df_bounce_ ? df_bounce_->ptr() : local;   // the host route: through host memory
+  if (card1_bcs) {   // card 1's copy engine
+    ZE_CHECK(zeCommandListAppendMemoryCopy(card1_bcs, dst, staging, bytes, nullptr, 0, nullptr));
+    if (zeCommandListHostSynchronize(card1_bcs, tmo) != ZE_RESULT_SUCCESS)
+      fail("card 1's copy of the drafter's taps did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
+  } else {
+    q().cards[df_bounce_ ? 1 : 0]->imm.copy(dst, staging, bytes);
+  }
+  if (df_bounce_) q().cards[0]->imm.copy(local, df_bounce_->ptr(), bytes);
+}
+
 void Qwen4ExpTpEngine::prepare_prefill() {
   if (pf_) return;
   const model::Qwen4ExpDesc& d = model_.desc;
@@ -625,13 +638,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     if (prefill_sizes(q().cards[0]->desc, max_len_, D.tp[wide][0].rows).xg < size_t(prefill::pad256(rows)) * tap_row)
       throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::prefill: the chunk scratch holds fewer than the "
                              "drafter's tapped rows");
-    if (ze_command_list_handle_t b = P.dev[1]->bcs) {   // card 1's copy engine writes them into card 0's memory
-      ZE_CHECK(zeCommandListAppendMemoryCopy(b, local, staging, size_t(rows) * tap_row, nullptr, 0, nullptr));
-      if (zeCommandListHostSynchronize(b, tmo) != ZE_RESULT_SUCCESS)
-        fail("card 1's copy of the drafter's taps did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
-    } else {
-      q().cards[0]->imm.copy(local, staging, size_t(rows) * tap_row);
-    }
+    df_taps_to_card0(local, staging, size_t(rows) * tap_row, P.dev[1]->bcs, tmo);
     const auto t1 = std::chrono::steady_clock::now();
     if (!q4_project_wide(*drafter_, D.cx, D.kc, D.s, q().cards[0]->desc, max_len_, D.tp[wide][0].rows, local, at, rows)) {
       drafter_project(local, at, rows);
@@ -1134,13 +1141,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
       if (prefill_sizes(q().cards[0]->desc, max_len_, D.tp[wide][0].rows).xg < size_t(prefill::pad256(rows)) * tap_row)
         bad("the pass scratch holds fewer than the drafter's tapped rows");
       const uint8_t* staging = df_staging_->as<uint8_t>() + size_t(stage0[kk]) * tap_row;
-      if (ze_command_list_handle_t b = P.dev[1]->bcs) {
-        ZE_CHECK(zeCommandListAppendMemoryCopy(b, local, staging, size_t(rows) * tap_row, nullptr, 0, nullptr));
-        if (zeCommandListHostSynchronize(b, tmo) != ZE_RESULT_SUCCESS)
-          fail("card 1's copy of the drafter's taps did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
-      } else {
-        q().cards[0]->imm.copy(local, staging, size_t(rows) * tap_row);
-      }
+      df_taps_to_card0(local, staging, size_t(rows) * tap_row, P.dev[1]->bcs, tmo);
       if (!q4_project_wide(*drafter_, D.cx, D.kc, D.s, q().cards[0]->desc, max_len_, D.tp[wide][0].rows, local,
                            df_from[kk], rows)) {
         drafter_project(local, df_from[kk], rows);

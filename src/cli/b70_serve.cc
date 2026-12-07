@@ -1446,7 +1446,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       return loader::load_drafter(cq::Q4Drafter::card(ctx, da.pipe.tp()), a.dflash.model, df_target,
                                   *model.parts[0].embed, da.df_format);
     }();
-    drafter.emplace(ctx, model, da.pipe.tp(), std::move(w), s.max_len, a.dflash.max_k);
+    drafter.emplace(ctx, model, da.pipe.tp(), std::move(w), s.max_len, a.dflash.max_k, da.host_landing);
   }
   if (da.pipe.tp()) {   // tensor parallel - every layer's half on each card (Qwen4ExpTpEngine)
     runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len,

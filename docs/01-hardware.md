@@ -214,8 +214,10 @@ Tensor parallel also runs without peer access, on the host route: `--parallel tp
 the root complex does not route peer-to-peer between the cards' ports, such as an Ampere Altra's. Each card's half
 then lands in pinned host memory that both cards reach, read with uncached loads
 ([04-architecture.md](04-architecture.md#how-the-two-cards-stay-in-step-under-tensor-parallel)), and the prompt pass
-crosses in two copies through pinned host stages. Both cards map these allocations, and each stays well under the
-4 GiB limit below. `pp` has no host route and still needs peer access.
+crosses in two copies through pinned host stages. Both cards map these allocations, and each stays under the 4 GiB
+limit below. They are pinned host memory outside the device memory plan, mostly the prompt pass's stages, measured a
+card at the default chunk widths: Qwen3.8-27B 168 MB, Inkling 2 Mini 415 MB, Qwen4-35B-A3B with its DFlash 2 drafter
+1.04 GB, Qwen3.8-Flash-Next 2.49 GB. `pp` has no host route and still needs peer access.
 
 The BAR is the window through which the host or the other card reaches a card's memory. A firmware resizable-BAR
 setting may cap it at 16 GB per card; the `xe` kernel driver resizes both cards' BARs to the full 32 GB when it loads.

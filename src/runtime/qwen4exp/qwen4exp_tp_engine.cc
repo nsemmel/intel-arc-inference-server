@@ -45,9 +45,6 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
                              std::to_string(model_.max_len) + ", the engine asked for " + std::to_string(max_len));
   if (d1.handle() != d0.handle())
     throw std::invalid_argument("runtime::qwen4exp::Qwen4ExpTpEngine: card 1 is not a view of card 0's context");
-  if (opt_.host_landing && drafter_)
-    throw std::runtime_error("--tp-landing host: the split DFlash drafter reads the head card's control block and "
-                             "readback across the cards, which has no host route yet; use --spec mtp or --spec off");
   if (!opt_.host_landing && (!d0.can_access_peer(d1) || !d1.can_access_peer(d0)))
     throw std::runtime_error("--parallel tp: the cards cannot access each other's memory (zeDeviceCanAccessPeer is "
                              "false), and each card's all-reduce writes the other's. Peer access needs the P2P-capable "
@@ -167,11 +164,16 @@ Qwen4ExpTpEngine::Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4L
         c.flush.emplace(build(c.ctx, model_, model_.parts[r], c.buffers, nullptr, nullptr, nullptr, ls, nullptr,
                               &c.binding));
       }
-    if (drafter_ && seq_ == 0)
+    if (drafter_ && seq_ == 0) {
       df_staging_ = std::make_unique<l0::Mem>(d1, l0::MemKind::Device,
                                               df_staging_bytes(d.hidden, uint32_t(drafter_->tap_layers().size()),
                                                                df_staging_rows(drafter_->window(), d.seqs,
                                                                                kTpPfChunks * model_.pf_rows)));
+      // the host route: card 1's copy engine moves the staged rows here in one copy, card 0 copies them in. The walk
+      // writes its taps to card 1's VRAM, not here: written straight to host memory they added ~290 ms of card 1's
+      // kernels to a 6,487-id prompt, as the peer route's writes into card 0 do (df_staging_'s comment).
+      if (opt_.host_landing) df_bounce_ = std::make_unique<l0::Mem>(d1, l0::MemKind::Host, df_staging_->size());
+    }
     // The 16-row list a card, where its binaries are built (B70_VERIFY_M8): one marker names the block.
     // (none for a dense model, whose MLP has no 16-row form). Not at Qwen4-35B-A3B's widths: a long prompt after a
     // request whose decode ran the 16-row list faulted card 0 at the start of its prompt pass (writes to unmapped

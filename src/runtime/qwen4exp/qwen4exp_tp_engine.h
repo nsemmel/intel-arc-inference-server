@@ -120,7 +120,8 @@ struct Q4TpOptions {
   bool eight_rows = false;                      // tests / probes only: CaptureOptions::eight_rows (with the head)
   // The host route: every decode crossing lands in pinned host memory both cards reach, read by the _LH twins
   // (kernels::qwen4exp::tp_reads_landing) - for two cards without peer access. The prefill's crossings go in two
-  // copies through pinned host stages (Q4TpPrefill::host). The split DFlash drafter is not ported, and refuses.
+  // copies through pinned host stages (Q4TpPrefill::host); the split DFlash drafter through its own host stages
+  // (cli::qwen4exp::Q4Drafter's `host`, DFlashDrafter::attach_split).
   bool host_landing = false;
 };
 
@@ -476,6 +477,13 @@ class Qwen4ExpTpEngine {
   // (858 -> 981 ms of kernels).
   [[=gs::Outside("the drafter's prompt tap staging: the plan's drafter term counts it")]]
   std::unique_ptr<l0::Mem> df_staging_;
+  // the host route: the staged rows' way to card 0 (df_taps_to_card0)
+  [[=gs::Outside("pinned host memory: outside the device plan")]]
+  std::unique_ptr<l0::Mem> df_bounce_;
+  // the drafter's staged rows (card 1) into card 0's `local`: card 1's copy engine writes them there, or on the host
+  // route into df_bounce_, then card 0 copies them in
+  void df_taps_to_card0(void* local, const void* staging, size_t bytes, ze_command_list_handle_t card1_bcs,
+                        uint64_t tmo_ns);
   // One one-card snapshot run's pieces on the cards: (card, device pointer, host offset within the run, bytes).
   struct Piece {
     uint32_t card;
