@@ -124,6 +124,10 @@ cmake --build build -j
 ctest --test-dir build
 ```
 
+On an AArch64 host: [Dockerfile.aarch64](Dockerfile.aarch64). Intel ships no compute runtime for arm64, so it builds on
+a base image that brings one built from source (see the file's header). There is no arm64 tarball. Host notes:
+[docs/01-hardware.md](docs/01-hardware.md#aarch64-hosts).
+
 ## Run
 
 ```sh

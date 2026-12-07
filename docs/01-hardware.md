@@ -217,6 +217,20 @@ never surfaces as an error. One large pinned host allocation that the second car
 prefix cache) triggered it. This is why any host allocation that both cards map stays at or below 4 GiB; the prefix
 cache, for one, is pinned in 2 GiB pieces.
 
+### AArch64 hosts
+
+Tested on an Ampere Altra (Neoverse N1) with two Arc Pro B65 cards, each on PCIe 4.0 x8, built with
+[Dockerfile.aarch64](../Dockerfile.aarch64) against a compute runtime built from source.
+
+- NEO assumes 47-bit host pointers, and on a kernel with 48-bit user addresses it returns wrong data without an error.
+  The base image keeps the process's mappings below 2^47 with an `LD_PRELOAD` shim (the Dockerfile's header).
+- On the Altra, kernels with the Ampere erratum-82288 workaround map the cards' memory as Device memory, where an
+  unaligned CPU store traps. NEO's direct-submission ring and semaphore must then live in system memory. Add
+  `-e NEOReadDebugKeys=1 -e DirectSubmissionBufferPlacement=1 -e DirectSubmissionSemaphorePlacement=1` to the run line
+  there. `NEOReadDebugKeys=1` makes NEO honour every debug key in the environment, so set no others.
+- The Altra's root complex does not route peer-to-peer traffic between its root ports, so the two cards have no peer
+  access and the hardware check refuses the pair; run on one card with `ZE_AFFINITY_MASK=0`.
+
 ### Device selection
 
 The CLIs have no device flag ([04-architecture.md](04-architecture.md)): `ZE_AFFINITY_MASK` decides which cards the
