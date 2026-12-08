@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/copy_chunks.h"
+#include "l0/dma_barrier.h"
 #include "l0/event.h"
 
 // The prefill Context: the Level Zero immediate list every prefill launch goes on.
@@ -157,6 +158,7 @@ Context::~Context() {
 
 void Context::wait() {
   zc(zeCommandListHostSynchronize(p_->list, UINT64_MAX), "zeCommandListHostSynchronize");
+  l0::dma_rmb();
 }
 
 void Context::launch(ze_kernel_handle_t k, uint32_t gx, uint32_t gy, uint32_t gz,
@@ -249,6 +251,7 @@ bool Context::wait_for(uint64_t timeout_ns) {
   const ze_result_t r = zeCommandListHostSynchronize(p_->list, timeout_ns);
   if (r == ZE_RESULT_NOT_READY) return false;
   zc(r, "zeCommandListHostSynchronize (bounded)");
+  l0::dma_rmb();
   return true;
 }
 

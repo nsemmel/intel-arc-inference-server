@@ -509,7 +509,8 @@ whole (no `--layers`):
   says that beats reading them over PCIe, per number of rows a step (1 for a plain step, 2-4 for a verify), and
   re-decides from the observed CPU time while serving. Under `tp` each card's halves go to the CPU, both cards' in one
   batch. `gpu` reads them over PCIe, `cpu` computes all of them on the CPU. The output is the same either way. The CPU
-  is shared: a busy CPU slows decode.
+  is shared: a busy CPU slows decode. The CPU kernel is AVX2, or AVX-512 where the CPU has it, on x86-64 and NEON on
+  AArch64; the startup line names it.
 
 With the n-gram table on the drive (`--n-gram-location ssd`, the default) the load pins 26.5 GB of host memory under
 `tp` at 65,536 (the experts 24.4 GB, the embedding 1.3 GB, the table's scales and row cache 0.8 GB), and the planner

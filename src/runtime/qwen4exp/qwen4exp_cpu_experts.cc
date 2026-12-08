@@ -1,7 +1,5 @@
 #include "runtime/qwen4exp/qwen4exp_cpu_experts.h"
 
-#include <immintrin.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -90,7 +88,7 @@ CpuExperts::CpuExperts(const std::vector<l0::Context*>& ctxs, const loader::Q4Lo
       cores_ = cpu::physical_cores();
       const char* avx2 = std::getenv("B70_CPU_EXPERTS_AVX2");
       avx2_forced_ = avx2 && !std::strcmp(avx2, "1") && cpu::cpu_has_avx512();
-      isa_ = avx2_forced_ ? cpu::Isa::Avx2 : cpu::best_isa();
+      isa_ = avx2_forced_ ? cpu::kBaseIsa : cpu::best_isa();
       if (!pool_) pool_ = std::make_shared<cpu::Pool>(cores_, cpu::pick_cpus(100));
       if (pool_of) {   // another request's route on the same CPU pool and link: its startup costs, not a second
                        // timing (one taken beside the others' work read 199 against 112-125 us an expert)
@@ -293,7 +291,7 @@ void CpuExperts::decide(bool log) {
                             (share_ > 1 ? " us a card's half expert at 1 / " : " us an expert at 1 / ") +
                             std::to_string(kVerifyRows) + " rows, PCIe " + std::to_string(int(pcie_us_ + 0.5)) +
                             " us, hand-off " + std::to_string(int(hand_us_[1] + 0.5)) + " us";
-  const char* isa = isa_ == cpu::Isa::Avx512 ? "AVX-512" : avx2_forced_ ? "AVX2 (forced)" : "AVX2";
+  const char* isa = isa_ == cpu::Isa::Avx512 ? "AVX-512" : isa_ == cpu::Isa::Neon ? "NEON" : avx2_forced_ ? "AVX2 (forced)" : "AVX2";
   if (!lo)
     std::fprintf(stderr, "experts: host-RAM experts read over PCIe (the CPU is slower on this machine: %s)\n",
                  costs.c_str());
@@ -432,7 +430,7 @@ void CpuExperts::loop() {
             c.host_layers[c.cursor[M]] != li)
           continue;
         const uint32_t ev = ev_index(c, M, li, 0);
-        while (!c.ev->signalled(ev) && Clock::now() - w0 < std::chrono::milliseconds(2)) _mm_pause();
+        while (!c.ev->signalled(ev) && Clock::now() - w0 < std::chrono::milliseconds(2)) cpu::cpu_relax();
         if (c.ev->signalled(ev)) batch.push_back(i);
       }
     }
@@ -469,7 +467,7 @@ void CpuExperts::loop() {
       seen = wake_.load(std::memory_order_acquire);
       last = Clock::now();
     } else {
-      _mm_pause();
+      cpu::cpu_relax();
     }
   }
 }

@@ -1,11 +1,15 @@
-// cpu::expert_forward (AVX2, and AVX-512 where the CPU has it) against the scalar fp32 twin
-// (tests/cpu/expert_int4_ref.h), random weights at Flash-Next's expert shape (hidden 2560, inter 640), every M 1..8,
-// one thread and four.
+// cpu::expert_forward (the base kernel: AVX2 on x86-64, NEON on AArch64; and AVX-512 where the CPU has it) against
+// the scalar fp32 twin (tests/cpu/expert_int4_ref.h), random weights at Flash-Next's expert shape (hidden 2560,
+// inter 640), every M 1..8, one thread and four.
 //
 // Under Intel SDE (the AVX-512 kernel on a CPU without it; slow, the whole run takes minutes):
 //   sde64 -skx -- build/tests/cpu_expert_test
-// The AVX2 half always runs; the AVX-512 half prints SKIP when the CPU lacks it.
+// The base half (AVX2 on x86-64, NEON on AArch64) always runs; the AVX-512 half prints SKIP when the CPU lacks it.
+#if defined(__x86_64__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -21,7 +25,11 @@ namespace {
 constexpr double kOutTol = 1e-4;
 constexpr uint32_t kHidden = 2560, kInter = 640;
 
+#if defined(__x86_64__)
 uint16_t f16(float f) { return _cvtss_sh(f, 0); }
+#else   // the same conversion, round to nearest even
+uint16_t f16(float f) { return vget_lane_u16(vreinterpret_u16_f16(vcvt_f16_f32(vdupq_n_f32(f))), 0); }
+#endif
 
 int check(cpu::Isa isa, const cpu::ExpertInt4& e, const std::vector<uint8_t>& gu_c, const std::vector<uint16_t>& gu_s,
           const std::vector<uint8_t>& dn_c, const std::vector<uint16_t>& dn_s, const std::vector<uint16_t>& x, unsigned threads) {
@@ -71,7 +79,7 @@ int main() {
   std::printf("expert %zu B (int4 + f16 scales)\n", e.bytes());
 
   int fails = 0;
-  for (unsigned t : {1u, 4u}) fails += check(cpu::Isa::Avx2, e, gu_c, gu_s, dn_c, dn_s, x, t);
+  for (unsigned t : {1u, 4u}) fails += check(cpu::kBaseIsa, e, gu_c, gu_s, dn_c, dn_s, x, t);
   if (cpu::cpu_has_avx512())
     for (unsigned t : {1u, 4u}) fails += check(cpu::Isa::Avx512, e, gu_c, gu_s, dn_c, dn_s, x, t);
   else

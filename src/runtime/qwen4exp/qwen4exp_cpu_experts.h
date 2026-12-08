@@ -125,9 +125,10 @@ class CpuExperts {
   std::shared_ptr<cpu::Pool> pool_;
   std::shared_ptr<std::mutex> pool_mu_;          // held around each batch on pool_ (the routes sharing it)
   unsigned cores_ = 0;
-  // The kernel's instruction set: AVX-512 where the CPU has it, unless B70_CPU_EXPERTS_AVX2=1 (same bits by design).
+  // The kernel's instruction set: AVX-512 where the CPU has it, unless B70_CPU_EXPERTS_AVX2=1; else AVX2, or NEON on
+  // AArch64 (same bits by design).
   bool avx2_forced_ = false;
-  cpu::Isa isa_ = cpu::Isa::Avx2;
+  cpu::Isa isa_ = cpu::kBaseIsa;
   // The experts' width on a card (cpu::kQ4Inter, or kQ4TpInter under tp) and the cards that hand off the same layer at
   // once (tp: 2, else 1: the startup measurement's batch).
   uint32_t inter_ = 0, share_ = 1;

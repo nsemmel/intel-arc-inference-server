@@ -47,3 +47,10 @@ Developer flags:
 | `--plan` | off | Inkling 2 Mini: print the memory plan from the checkpoint's headers (both cards' with `--parallel pp` or `tp`; with `--max-len`, `--spec`), then exit |
 
 Environment variables (test switches, tool settings, the Hugging Face cache): [environment-variables.md](environment-variables.md).
+
+## Building on AArch64
+
+The same CMake build runs on an AArch64 host: CMake picks `-march=armv8.2-a` there in place of `-march=broadwell`,
+and finds Level Zero through pkg-config, so a runtime installed outside `/usr` needs `PKG_CONFIG_PATH`. The CPU experts' base kernel is NEON there: `cpu_expert_test` and
+`cpu_expert_q4_test` run it, and `cpu_expert_bench --isa avx512` picks the AVX-512 kernel while any other value runs
+the base kernel (AVX2 on x86-64, NEON on AArch64).

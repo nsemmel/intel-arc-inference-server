@@ -64,10 +64,24 @@ class Pool {
   std::atomic<unsigned> sleepers_{0};   // workers blocked in gen_.wait (run() notifies only then)
 };
 
-enum class Isa { Avx2, Avx512 };
+enum class Isa { Avx2, Avx512, Neon };
 const char* isa_name(Isa i);
-bool cpu_has_avx512();   // avx512f + avx512bw at run time
-inline Isa best_isa() { return cpu_has_avx512() ? Isa::Avx512 : Isa::Avx2; }
+bool cpu_has_avx512();   // avx512f + avx512bw at run time (never off x86-64)
+// The kernel every CPU of the build's architecture runs: AVX2 on x86-64, NEON on AArch64 (the same sums, bit for bit).
+#if defined(__aarch64__)
+inline constexpr Isa kBaseIsa = Isa::Neon;
+#else
+inline constexpr Isa kBaseIsa = Isa::Avx2;
+#endif
+inline Isa best_isa() { return cpu_has_avx512() ? Isa::Avx512 : kBaseIsa; }
+// Spin-wait hint: pause on x86. On AArch64 isb: yield is a nop on Neoverse cores, isb stalls briefly as pause does.
+inline void cpu_relax() {
+#if defined(__x86_64__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  __asm__ __volatile__("isb");
+#endif
+}
 
 // Scratch for one call: x as fp32 [M][hidden], h [M][inter].
 struct ExpertScratch {

@@ -8,8 +8,6 @@
 // A GPU kernel polling a host-USM flag (rt_set / rt_wait) was tried first and dropped: the kernel never saw the host's
 // store (a system-scope atomic load rewrote the line with a stale value, an uncached load saw nothing).
 // Usage (card 0, CPU job beside): tools/gpu_lock.sh card 0 -- flock /tmp/b70-cpu-model.lock build/tools/probe/probe_cpu_roundtrip
-#include <immintrin.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -66,11 +64,11 @@ void handoff_thread(Shared* sh, const std::vector<cpu::ExpertInt4>* experts, uns
   cpu::ExpertScratch sc;
   std::vector<float> tmp(size_t(kMaxM) * kHidden), acc(size_t(kMaxM) * kHidden);
   uint64_t seen = 0, next_expert = 0;
-  const cpu::Isa isa = cpu::Isa::Avx2;
+  const cpu::Isa isa = cpu::kBaseIsa;
   for (;;) {
     unsigned spins = 0;
     while (sh->epoch.load(std::memory_order_acquire) == seen && !sh->quit.load(std::memory_order_relaxed)) {
-      if (++spins > 2000) std::this_thread::yield(); else _mm_pause();
+      if (++spins > 2000) std::this_thread::yield(); else cpu::cpu_relax();
     }
     if (sh->quit.load()) return;
     seen = sh->epoch.load(std::memory_order_acquire);
@@ -81,7 +79,7 @@ void handoff_thread(Shared* sh, const std::vector<cpu::ExpertInt4>* experts, uns
       const double w0 = now_s();
       while (!sh->ev->signalled(2 * i)) {
         if (now_s() - w0 > 5) { std::printf("host: layer %u never arrived\n", i); std::exit(3); }
-        _mm_pause();
+        cpu::cpu_relax();
       }
       std::atomic_thread_fence(std::memory_order_acquire);
       const uint16_t* x = reinterpret_cast<const uint16_t*>(sh->rows[i]);

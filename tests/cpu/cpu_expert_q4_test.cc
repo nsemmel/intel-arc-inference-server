@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
   for (auto& r : x)
     for (auto& v : r) v = common::f32_to_bf16(xv(rng));
   int fails = 0;
-  std::vector<cpu::Isa> isas{cpu::Isa::Avx2};
+  std::vector<cpu::Isa> isas{cpu::kBaseIsa};
   if (cpu::cpu_has_avx512()) isas.push_back(cpu::Isa::Avx512);
   // inter 640 (one card, DN_KS 2) and 320 (a tp card's half, DN_KS 1)
   for (const uint32_t inter : {kI, cpu::kQ4TpInter}) {

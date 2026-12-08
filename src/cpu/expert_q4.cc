@@ -1,6 +1,10 @@
 #include "cpu/expert_q4.h"
 
+#if defined(__x86_64__)
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -53,6 +57,7 @@ inline uint16_t silu_up(float gate, float up) {
   return common::f32_to_bf16(rf(g / (1.0f + exp_torch(-g))) * u);
 }
 
+#if defined(__x86_64__)
 // One n-tile's 16 columns over k-groups [0, ng) from `tile` (its group g0), R rows of fp32 x (row stride ld, at
 // k = 64 g0): res[r][lane]. Lanes 0..7 then 8..15, a ymm each. The first product of a word is a multiply where the
 // card adds it to 0: equal except for the sign of a zero, which the group sum (from +0) absorbs.
@@ -116,10 +121,52 @@ B70_AVX512 inline void tile_dot512(const uint32_t* tile, uint32_t ng, const floa
   }
   for (int r = 0; r < R; ++r) _mm512_storeu_ps(res + r * 16, acc[r]);
 }
+#elif defined(__aarch64__)
+// One n-tile's 16 columns over k-groups [0, ng) from `tile` (its group g0), R rows of fp32 x (row stride ld, at
+// k = 64 g0): res[r][lane]. The AVX2 kernel's operations on every lane in the same order, four lanes a vector (lanes
+// 4h..4h+3), so the same bits: a lane never meets another before the store.
+template <int R>
+inline void tile_dot(const uint32_t* tile, uint32_t ng, const float* x, size_t ld, float* res) {
+  const uint32x4_t m0f = vdupq_n_u32(0xF);
+  const int32x4_t eight = vdupq_n_s32(8);
+  for (int h = 0; h < 4; ++h) {
+    float32x4_t acc[R];
+    for (int r = 0; r < R; ++r) acc[r] = vdupq_n_f32(0.0f);
+    const uint32_t* t = tile;
+    for (uint32_t g = 0; g < ng; ++g, t += kTile) {
+      // the 16 lanes' f16 scales are 8 u32 at t + 128, two lanes a word (little-endian): lanes 4h..4h+3 in words 2h, 2h+1
+      const float32x4_t sc = vcvt_f32_f16(vreinterpret_f16_u32(vld1_u32(t + 128 + h * 2)));
+      float32x4_t gacc[R];
+      for (int r = 0; r < R; ++r) gacc[r] = vdupq_n_f32(0.0f);
+      for (int j = 0; j < 8; ++j) {
+        uint32x4_t w = vld1q_u32(t + j * 16 + h * 4);
+        float32x4_t c[8];
+        for (int i = 0; i < 8; ++i) {
+          c[i] = vcvtq_f32_s32(vsubq_s32(vreinterpretq_s32_u32(vandq_u32(w, m0f)), eight));
+          w = vshrq_n_u32(w, 4);
+        }
+        for (int r = 0; r < R; ++r) {
+          const float* xv = x + size_t(r) * ld + size_t(g) * 64 + j * 8;
+          float32x4_t a = vmulq_f32(c[0], vdupq_n_f32(xv[0]));
+          for (int i = 1; i < 8; ++i) a = vfmaq_f32(a, c[i], vdupq_n_f32(xv[i]));
+          gacc[r] = vaddq_f32(gacc[r], a);
+        }
+      }
+      for (int r = 0; r < R; ++r) acc[r] = vaddq_f32(acc[r], vmulq_f32(gacc[r], sc));
+    }
+    for (int r = 0; r < R; ++r) vst1q_f32(res + r * 16 + h * 4, acc[r]);
+  }
+}
+#endif
 template <int R, bool W>
 inline void tile(const uint32_t* t, uint32_t ng, const float* x, size_t ld, float* res) {
+#if defined(__x86_64__)
   if constexpr (W) tile_dot512<R>(t, ng, x, ld, res);
   else tile_dot<R>(t, ng, x, ld, res);
+#else
+  static_assert(!W, "the 16-lane kernel is AVX-512's");
+  tile_dot<R>(t, ng, x, ld, res);
+#endif
 }
 
 // gate||up unit p (intermediate columns [16 p, 16 p + 16)): work-group blk = p / 2 of q4_moe_gate_up, its gate tile
@@ -226,10 +273,15 @@ void q4_experts(const Q4Job* jobs, uint32_t count, Pool* pool, Isa isa, uint32_t
     if (jobs[e].n < 1 || jobs[e].n > kMaxRows) throw std::invalid_argument("q4_experts: 1..8 rows");
   if (inter != kQ4Inter && inter != kQ4TpInter) throw std::invalid_argument("q4_experts: inter 640 or 320");
   if (isa == Isa::Avx512 && !cpu_has_avx512()) throw std::runtime_error("q4_experts: this CPU has no AVX-512");
+  if (isa != Isa::Avx512 && isa != kBaseIsa) throw std::runtime_error("q4_experts: this build has no such kernel");
   if (count == 0) return;
   thread_local std::vector<uint16_t> h;
   h.resize(size_t(count) * kMaxRows * inter);
+#if defined(__x86_64__)
   const auto fn = isa == Isa::Avx512 ? run_phase<true> : run_phase<false>;
+#else
+  const auto fn = run_phase<false>;
+#endif
   Phase p1;
   p1.jobs = jobs;
   p1.count = count;
