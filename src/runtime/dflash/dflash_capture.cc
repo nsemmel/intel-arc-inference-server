@@ -10,6 +10,7 @@
 
 #include "kernels/dflash_kernels.h"
 #include "kernels/kernels.h"
+#include "kernels/tp_kernels.h"
 #include "loader/dflash_layout.h"
 #include "runtime/buffers.h"
 #include "runtime/control.h"
@@ -34,9 +35,13 @@ const uint8_t* at(const void* p, size_t off) { return static_cast<const uint8_t*
 
 class Walk {
  public:
+  // `head`: this Walk records the split draft's head list. On the host route it binds the head side's own sessions
+  // (DFlashHeadSide::sessions) in place of `b`'s.
   Walk(l0::Context& ctx, const loader::DFlashWeights& w, DFlashBuffers& b, const CaptureOptions& opt,
-       const TpLink* tp = nullptr, uint32_t session = 0, const DFlashHeadSide* hs = nullptr)
-      : ctx_(ctx), w_(w), d_(w.desc), b_(b), s_(b.session(session)), opt_(opt), tp_(tp), hs_(hs),
+       const TpLink* tp = nullptr, uint32_t session = 0, const DFlashHeadSide* hs = nullptr, bool head = false)
+      : ctx_(ctx), w_(w), d_(w.desc), b_(b),
+        s_(head && hs && !hs->sessions.empty() ? hs->sessions.at(session) : b.session(session)), opt_(opt), tp_(tp),
+        hs_(hs), head_(head),
         step_{l0::CmdList::regular(ctx), 0, {}, {}, {}} {
     if (opt_.profile) opt_.profile->events.clear();
   }
@@ -290,8 +295,10 @@ class Walk {
         launch(k, M_ - 1);
       }
       if (hs_) {   // the split draft's layers: the final norm's rows and the candidates to the head's card
-        step_.list.copy(hs_->x->ptr(), b_.x.ptr(), hs_->x->size());
-        step_.list.copy(hs_->candidate->ptr(), b_.candidate->ptr(), hs_->candidate->size());
+        // (the host route: into the host stages, which the head's list copies in at its start)
+        step_.list.copy((hs_->x_stage ? hs_->x_stage : hs_->x)->ptr(), b_.x.ptr(), hs_->x->size());
+        step_.list.copy((hs_->candidate_stage ? hs_->candidate_stage : hs_->candidate)->ptr(), b_.candidate->ptr(),
+                        hs_->candidate->size());
         return finish(draft_launches(d_, true) - head_launches(d_), "split draft's layers");
       }
       if (tp_) {
@@ -506,7 +513,8 @@ class Walk {
   void cross(const loader::DeviceWeight& w) {
     if (!tp_) return;
     const uint32_t s = w.kind == model::WeightKind::Int4 ? w.shape.S : 1u;
-    const std::string v = kd::tp_sum_variant(s, tp_->rank, M_);
+    const std::string v = tp_->land_host ? kernels::tp_land_host(kd::tp_sum_variant(s, tp_->rank, M_))
+                                         : kd::tp_sum_variant(s, tp_->rank, M_);
     {   // tp_send(partials, peer_land, ctr, own), grid (FOLD_G, M)
       l0::Kernel& k = kernel(v, "tp_send", kd::kWg);
       k.arg_ptr(0, b_.gout.ptr());
@@ -663,6 +671,10 @@ class Walk {
   void launch(l0::Kernel& k, uint32_t gx, uint32_t gy = 1, uint32_t gz = 1) {
     require(!pending_entry_.empty(), "launch() without a preceding kernel()");
     if (!copied_in_) {   // the host's control blocks in, before the list's first launch
+      if (head_ && hs_ && hs_->x_stage) {   // the host route: first the x and candidates the layers' list staged
+        step_.list.copy(hs_->x->ptr(), hs_->x_stage->ptr(), hs_->x->size());
+        step_.list.copy(hs_->candidate->ptr(), hs_->candidate_stage->ptr(), hs_->candidate->size());
+      }
       for (const DFlashBuffers::Session& x : list_sessions())
         if (x.dctl_host) step_.list.copy(x.dctl->ptr(), x.dctl_host->ptr(), x.dctl->size());
       copied_in_ = true;
@@ -713,7 +725,8 @@ class Walk {
     const uint32_t n = ctrls_ ? uint32_t(ctrls_->size()) : rows_;
     if (n == 0) return {s_};
     std::vector<DFlashBuffers::Session> v;
-    for (uint32_t z = 0; z < n; ++z) v.push_back(b_.session(z0_ + z));
+    for (uint32_t z = 0; z < n; ++z)
+      v.push_back(head_ && hs_ && !hs_->sessions.empty() ? hs_->sessions.at(z0_ + z) : b_.session(z0_ + z));
     return v;
   }
 
@@ -729,6 +742,7 @@ class Walk {
   const CaptureOptions opt_;
   const TpLink* tp_;
   const DFlashHeadSide* hs_;   // a split draft's head side (the layers' list copies into it, the head's list reads it)
+  const bool head_ = false;   // the split draft's head list (Walk's `head`)
   // The kernels' shapes: the whole drafter's, a TP card's half by its descriptor, or Flash-Next's drafter's.
   const kd::Shape& sh_ = d_.q_heads == kd::kQwen38Tp.NH && d_.inter == kd::kQwen38Tp.I ? kd::kQwen38Tp
                          : d_.hidden == kd::kFlashNext.H && d_.inter == kd::kFlashNext.I ? kd::kFlashNext
@@ -788,7 +802,7 @@ CapturedStep build_dflash_draft_layers(l0::Context& ctx, const loader::DFlashWei
 CapturedStep build_dflash_draft_head(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                      DFlashBuffers& b, const l0::Mem& control, const DFlashHeadSide& hs,
                                      uint32_t session, const CaptureOptions& opt) {
-  return Walk(ctx, w, b, opt, nullptr, session, &hs).head(t, control.ptr(), control.size());
+  return Walk(ctx, w, b, opt, nullptr, session, &hs, /*head=*/true).head(t, control.ptr(), control.size());
 }
 
 CapturedStep build_dflash_draft_layers_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
@@ -800,7 +814,7 @@ CapturedStep build_dflash_draft_layers_seqs(l0::Context& ctx, const loader::DFla
 CapturedStep build_dflash_draft_head_seqs(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                           DFlashBuffers& b, const std::vector<const void*>& controls,
                                           const DFlashHeadSide& hs, const CaptureOptions& opt, uint32_t z0) {
-  return Walk(ctx, w, b, opt, nullptr, 0, &hs).group(z0).head_seqs(t, controls);
+  return Walk(ctx, w, b, opt, nullptr, 0, &hs, /*head=*/true).group(z0).head_seqs(t, controls);
 }
 
 CapturedStep build_dflash_draft_tp(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,

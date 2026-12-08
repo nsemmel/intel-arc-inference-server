@@ -174,6 +174,18 @@ struct Q4TpPrefill {
   void* x = nullptr;
   void* peer_x = nullptr;
   void* peer_H = nullptr;
+  // The host route (Q4TpOptions::host_landing: no peer access). Each crossing goes in two copies: the sender copies
+  // into its own pinned stage, at the offsets it would write in the peer's buffer, and signals sent; at its wait site
+  // the receiver's compute list waits for that sent and copies the peer's stage into its own buffer.
+  bool host = false;
+  float* stage_fold[2] = {nullptr, nullptr};
+  float* peer_stage_fold[2] = {nullptr, nullptr};
+  void* stage_lists = nullptr;        // this chunk's selection rows, one QSA layer's [rows][kListRow] (reused, as lists)
+  void* peer_stage_lists = nullptr;
+  void* stage_x = nullptr;            // [rows][hidden] bf16
+  void* peer_stage_x = nullptr;
+  void* stage_H = nullptr;            // [rows][hc_n] bf16
+  void* peer_stage_H = nullptr;
 };
 
 // The host-memory experts read ahead. With the expert tier a layer's missed experts

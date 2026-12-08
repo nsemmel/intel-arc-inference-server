@@ -99,6 +99,11 @@ bool project_wide(prefill::Context& cx, prefill::KernelCache& kc, const TapDraft
 // that list's card; the head side's rows are scratch every session shares.
 struct DFlashHeadSide {
   l0::Mem *x = nullptr, *candidate = nullptr, *cand = nullptr, *unary = nullptr, *hid = nullptr;
+  // The host route (no peer access): the layers' list copies x and the candidates into these host stages instead of
+  // the head's card, and the head's list copies them in at its start; the head's list binds `sessions` - each
+  // session's control block and readback on the head's card (the host copies shared) - in place of the layers' card's.
+  l0::Mem *x_stage = nullptr, *candidate_stage = nullptr;
+  std::vector<DFlashBuffers::Session> sessions;
 };
 CapturedStep build_dflash_draft_layers(l0::Context& ctx, const loader::DFlashWeights& w, const DFlashTarget& t,
                                        DFlashBuffers& b, const l0::Mem& control, const DFlashHeadSide& hs,

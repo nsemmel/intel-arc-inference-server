@@ -50,6 +50,7 @@ struct Stage {
 // card: rank 0 of 1.
 struct Tp {
   uint32_t rank = 0, size = 1;
+  bool host = false;   // the host route (TpEngine's host_landing): the landings in host memory, the _LH crossings
   constexpr bool on() const { return size > 1; }
   constexpr uint32_t draft_q_heads() const { return model::Inkling2Desc::q_heads / size; }
   constexpr uint32_t draft_kv_heads() const { return model::Inkling2Desc::kv_heads / size; }

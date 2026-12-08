@@ -188,8 +188,9 @@ class Walk {
       combine(src_, false, nullptr);   // _S2_NN over this card's rows
       src_ = HcSrc::None;
     }
-    send_rows(Ho_(), static_cast<uint8_t*>(tp_->peer_H) + size_t(r0_) * d_.hc_n() * 2, size_t(mine_) * d_.hc_n() * 2,
-              12, u);
+    const size_t at = size_t(r0_) * d_.hc_n() * 2;
+    send_rows(Ho_(), static_cast<uint8_t*>(tp_->peer_H) + at, tp_->host ? static_cast<uint8_t*>(tp_->stage_H) + at : nullptr,
+              size_t(mine_) * d_.hc_n() * 2, 12, u);
   }
   void tp_hc(uint32_t u) {
     const uint32_t l = u / 2;
@@ -198,7 +199,9 @@ class Walk {
       require(L.hc_attn && L.hc_mlp && L.router && ((L.gate_up && L.down) || L.expert_row) && L.shared,
               "layer " + std::to_string(l) + " is not fully loaded");
       if (l == d_.ple_layer) {
-        cx_.wait_event(row_ev(14 + 1 - tp_->rank, u));
+        const size_t at = size_t(peer_r0()) * d_.hc_n() * 2;
+        pull(static_cast<uint8_t*>(H_()) + at, static_cast<const uint8_t*>(tp_->peer_stage_H) + at,
+             size_t(peer_rows()) * d_.hc_n() * 2, row_ev(14 + 1 - tp_->rank, u));
         ple(L);
       }
       hc(*L.hc_attn);
@@ -207,13 +210,16 @@ class Walk {
     } else {
       hc(*L.hc_mlp);
     }
-    send_rows(xo_(), static_cast<uint8_t*>(tp_->peer_x) + size_t(r0_) * d_.hidden * 2, size_t(mine_) * d_.hidden * 2, 8,
-              u);
+    const size_t at = size_t(r0_) * d_.hidden * 2;
+    send_rows(xo_(), static_cast<uint8_t*>(tp_->peer_x) + at, tp_->host ? static_cast<uint8_t*>(tp_->stage_x) + at : nullptr,
+              size_t(mine_) * d_.hidden * 2, 8, u);
   }
   void tp_block(uint32_t u) {
     const uint32_t l = u / 2;
     const loader::Q4Layer& L = part_.layer(l);
-    cx_.wait_event(row_ev(10 + 1 - tp_->rank, u));
+    const size_t at = size_t(peer_r0()) * d_.hidden * 2;
+    pull(static_cast<uint8_t*>(x_()) + at, static_cast<const uint8_t*>(tp_->peer_stage_x) + at,
+         size_t(peer_rows()) * d_.hidden * 2, row_ev(10 + 1 - tp_->rank, u));
     if (u % 2 == 0) {
       if (d_.is_qsa(l))
         qsa(l, L);
@@ -226,7 +232,9 @@ class Walk {
   }
   // Rows of this chunk to the peer: ready (row + rank) after this card's work so far, the copy on the copy-engine list,
   // sent (row + 2 + rank) - the peer waits for that (row_ev(row + 2 + rank, u)).
-  void send_rows(const void* src, void* dst, size_t bytes, uint32_t row, uint32_t u) {
+  // `stage`: the host route's own stage at the same offset (null off that route): the copy goes there instead.
+  void send_rows(const void* src, void* dst, void* stage, size_t bytes, uint32_t row, uint32_t u) {
+    if (tp_->host) dst = stage;
     const uint32_t r = tp_->rank;
     ze_event_handle_t sent = row_ev(row + 2 + r, u);
     if (tp_->bcs) {
@@ -245,12 +253,19 @@ class Walk {
   void tp_rest() {
     if (!attend_) return;
     attend_ = false;
-    cx_.wait_event(lists_ev(4 + 1 - tp_->rank));
-    attend(unit_ / 2);
+    const uint32_t l = unit_ / 2;
+    const size_t lrow = size_t(kListRow) * 4, at = size_t(peer_r0()) * lrow;
+    pull(static_cast<uint8_t*>(lists_(d_.qsa_before(l))) + at, static_cast<const uint8_t*>(tp_->peer_stage_lists) + at,
+         size_t(peer_rows()) * lrow, lists_ev(4 + 1 - tp_->rank));
+    attend(l);
   }
   void tp_wait() {
     const uint32_t u = unit_ - 1, r = tp_->rank;
-    cx_.wait_event(sent(1 - r, u));
+    // the bytes the peer's cross() sent: its slice (1 - r), at this card's rows
+    const size_t e = halves_[u] ? 2 : 4, off = (size_t(1 - r) * R_ + (rsplit_ ? r0_ : 0)) * d_.hidden * e;
+    pull(reinterpret_cast<uint8_t*>(tp_->fold[u & 1u]) + off,
+         reinterpret_cast<const uint8_t*>(tp_->peer_stage_fold[u & 1u]) + off, size_t(rsplit_ ? mine_ : C_) * d_.hidden * e,
+         sent(1 - r, u));
     fold_ = tp_->fold[u & 1u];
   }
   void tp_end() {
@@ -287,6 +302,11 @@ class Walk {
     require(&s_.desc == &c_ || s_.desc.layers == d_.layers, "the prefill scratch was sized for another descriptor");
     require(s_.max_len == b().max_len, "the prefill scratch's score rows were sized for another max_len");
     if (tp_) {   // the card's buffers are one card's placement at the card's shapes
+      if (halves_.size() != tp_->units) halves_.assign(tp_->units, 0);
+      require(!tp_->host || (tp_->stage_fold[0] && tp_->stage_fold[1] && tp_->peer_stage_fold[0] &&
+                             tp_->peer_stage_fold[1] && tp_->stage_lists && tp_->peer_stage_lists && tp_->stage_x &&
+                             tp_->peer_stage_x && tp_->stage_H && tp_->peer_stage_H),
+              "a host-route chunk without its stages");
       require(m_.placement.tp && &b().desc == &c_ && part_.first == 0 && part_.end == d_.layers &&
                   (b().holds_ple() || !d_.has_ple()),
               "a tensor-parallel chunk without the tp placement, the card's buffers or every layer's half");
@@ -925,7 +945,8 @@ class Walk {
     prefill::profile_wait(cx_, Phase::kAttnPrep);
     if (!split_) return;
     // this card's selection rows into the same rows of the peer's
-    uint8_t* dst = static_cast<uint8_t*>(tp_->peer_lists) + (tp_->lists ? 0 : pf_list_at(qi, R_)) + r0 * lrow;
+    uint8_t* dst = tp_->host ? static_cast<uint8_t*>(tp_->stage_lists) + r0 * lrow
+                             : static_cast<uint8_t*>(tp_->peer_lists) + (tp_->lists ? 0 : pf_list_at(qi, R_)) + r0 * lrow;
     const size_t bytes = size_t(n) * lrow;
     const uint32_t r = tp_->rank;
     if (tp_->bcs) {
@@ -1178,7 +1199,8 @@ class Walk {
     // the row split: only the peer's rows of this card's slice (the peer folds those, this card its own)
     const uint32_t p0 = !rsplit_ ? 0 : r == 1 ? 0 : tp_rows_cut(C_), pn = rsplit_ ? C_ - mine_ : C_;
     const size_t e = halves ? 2 : 4, off = (size_t(r) * R_ + p0) * d_.hidden * e;   // bytes: the slices' element size
-    void* dst = reinterpret_cast<uint8_t*>(tp_->peer_fold[u & 1u]) + off;
+    halves_[u] = halves;
+    void* dst = reinterpret_cast<uint8_t*>(tp_->host ? tp_->stage_fold[u & 1u] : tp_->peer_fold[u & 1u]) + off;
     const void* src = reinterpret_cast<const uint8_t*>(tp_->fold[u & 1u]) + off;
     const size_t bytes = size_t(pn) * d_.hidden * e;
     if (tp_->bcs) {
@@ -1250,6 +1272,17 @@ class Walk {
   uint8_t* Ho_() const { return static_cast<uint8_t*>(H_()) + size_t(r0_) * d_.hc_n() * 2; }
   uint8_t* injo_() const { return static_cast<uint8_t*>(inj_()) + size_t(r0_) * d_.hc * 4; }
   void* y_() const { return own_ ? own_->y : s_.y.ptr(); }
+  // The peer's rows under the row split (tp_rows_cut: card 0 [0, cut), card 1 the rest).
+  uint32_t peer_r0() const { return tp_->rank == 0 ? tp_rows_cut(C_) : 0; }
+  uint32_t peer_rows() const { return tp_->rank == 0 ? C_ - tp_rows_cut(C_) : tp_rows_cut(C_); }
+  // The receiving end of a crossing: wait for the peer's `sent`; on the host route, then copy the peer's stage into
+  // `dst`. The copy goes on the compute list, which only waits here anyway. The card has one copy engine, so on the
+  // copy-engine list a pull queues behind the card's own send and the read ahead's pieces (Flash-Next, a cold 26k-id
+  // prompt: 8.66 s with the pulls there, 7.15 s here). Called at the wait site, after the peer's signal is appended.
+  void pull(void* dst, const void* peer_stage, size_t bytes, ze_event_handle_t sent) {
+    cx_.wait_event(sent);
+    if (tp_->host) cx_.copy(dst, peer_stage, bytes);
+  }
   // QSA layer qi's selection rows: the injected ones, the pair's second chunk's one layer (tp), or the scratch's.
   void* lists_(uint32_t qi) const {
     if (injected_) return at(*injected_, pf_list_at(qi, R_));
@@ -1374,6 +1407,7 @@ class Walk {
   std::span<const Q4PfRun> runs_;
   std::function<void(uint32_t, uint32_t, bool)> before_;   // prefill_pass's `before`, or empty
   uint32_t ro_ = 0;
+  std::vector<uint8_t> halves_;   // per unit: its crossing's element size was 2 (bf16 halves), else 4 (tp_wait's pull)
   const void* moe_route_ = nullptr;
   bool keep_moe_output_ = false;
   int pending_layer_ = -1;          // the layer whose output the next combine of a MoE's y materialises

@@ -97,6 +97,8 @@ struct Q4TpPrefillState {
     // the scratch's (the same when equal)
     std::array<std::array<Q4TpPrefill, kTpPfChunks>, 3> tp;
     ze_command_list_handle_t bcs = nullptr;   // the copy engine's list (null: crossings on the compute list)
+    // the host route's stages (pinned host; Q4TpPrefill::host): what this card's crossings copy out, for the peer's pulls
+    std::unique_ptr<l0::Mem> stage_fold, stage_x, stage_H, stage_lists;
     // the MTP head's card: the head pass's R rows, its Control for the chunk (host), its own rows at one
     // card's widths (Qwen4ExpMtpPrefill::partials / q16)
     std::unique_ptr<l0::Mem> mtp_R, hctl, mtp_part, mtp_q16;
@@ -162,6 +164,19 @@ void require(bool ok, const std::string& what) {
 }
 }  // namespace
 
+void Qwen4ExpTpEngine::df_taps_to_card0(void* local, const void* staging, size_t bytes,
+                                        ze_command_list_handle_t card1_bcs, uint64_t tmo) {
+  void* const dst = df_bounce_ ? df_bounce_->ptr() : local;   // the host route: through host memory
+  if (card1_bcs) {   // card 1's copy engine
+    ZE_CHECK(zeCommandListAppendMemoryCopy(card1_bcs, dst, staging, bytes, nullptr, 0, nullptr));
+    if (zeCommandListHostSynchronize(card1_bcs, tmo) != ZE_RESULT_SUCCESS)
+      fail("card 1's copy of the drafter's taps did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
+  } else {
+    q().cards[df_bounce_ ? 1 : 0]->imm.copy(dst, staging, bytes);
+  }
+  if (df_bounce_) q().cards[0]->imm.copy(local, df_bounce_->ptr(), bytes);
+}
+
 void Qwen4ExpTpEngine::prepare_prefill() {
   if (pf_) return;
   const model::Qwen4ExpDesc& d = model_.desc;
@@ -185,6 +200,14 @@ void Qwen4ExpTpEngine::prepare_prefill() {
   for (uint32_t r = 0; r < 2; ++r) {
     ps->dev[r] = std::make_unique<Q4TpPrefillState::Dev>(q().cards[r]->ctx, q().cards[r]->desc, d, max_len_, rows);
     ps->dev[r]->hidden = d.hidden;
+    if (opt_.host_landing) {   // the stages: the fold slots' mirror; per chunk x rows, residual rows, one layer's lists
+      Q4TpPrefillState::Dev& D = *ps->dev[r];
+      l0::Context& c = q().cards[r]->ctx;
+      D.stage_fold = std::make_unique<l0::Mem>(c, l0::MemKind::Host, D.fold.size(), 4096);
+      D.stage_x = std::make_unique<l0::Mem>(c, l0::MemKind::Host, size_t(kTpPfChunks) * rows * d.hidden * 2, 4096);
+      D.stage_H = std::make_unique<l0::Mem>(c, l0::MemKind::Host, size_t(kTpPfChunks) * rows * d.hc_n() * 2, 4096);
+      D.stage_lists = std::make_unique<l0::Mem>(c, l0::MemKind::Host, size_t(kTpPfChunks) * rows * kListRow * 4, 4096);
+    }
     ps->dev[r]->cx.set_phase_waits(false);   // a wavefront: a phase wait would wait on the other card's unappended units
     ps->dev[r]->ring = make_pf_ring(q().cards[r]->ctx, model_.parts[r], q().cards[r]->desc);
     prepare_hc_slabs(q().cards[r]->ctx, ps->dev[r]->cx, ps->dev[r]->kc, model_.desc, model_.parts[r],
@@ -235,6 +258,20 @@ void Qwen4ExpTpEngine::prepare_prefill() {
       for (uint32_t k = 0; k < 2; ++k) {
         t.fold[k] = D.fold.as<float>() + D.slot_off(h, k, wr);
         t.peer_fold[k] = P.fold.as<float>() + P.slot_off(h, k, wr);
+      }
+      t.host = opt_.host_landing;
+      if (t.host) {   // the stages at the same pitch: chunk h's, this card's and the peer's
+        for (uint32_t k = 0; k < 2; ++k) {
+          t.stage_fold[k] = D.stage_fold->as<float>() + D.slot_off(h, k, wr);
+          t.peer_stage_fold[k] = P.stage_fold->as<float>() + P.slot_off(h, k, wr);
+        }
+        const size_t xb = size_t(wr) * d.hidden * 2, hb = size_t(wr) * d.hc_n() * 2, lb = size_t(wr) * kListRow * 4;
+        t.stage_x = D.stage_x->as<uint8_t>() + h * xb;
+        t.peer_stage_x = P.stage_x->as<uint8_t>() + h * xb;
+        t.stage_H = D.stage_H->as<uint8_t>() + h * hb;
+        t.peer_stage_H = P.stage_H->as<uint8_t>() + h * hb;
+        t.stage_lists = D.stage_lists->as<uint8_t>() + h * lb;
+        t.peer_stage_lists = P.stage_lists->as<uint8_t>() + h * lb;
       }
       t.yf = D.yf.as<uint16_t>();
       t.ev = &ps->ev;
@@ -601,13 +638,7 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     if (prefill_sizes(q().cards[0]->desc, max_len_, D.tp[wide][0].rows).xg < size_t(prefill::pad256(rows)) * tap_row)
       throw std::logic_error("runtime::qwen4exp::Qwen4ExpTpEngine::prefill: the chunk scratch holds fewer than the "
                              "drafter's tapped rows");
-    if (ze_command_list_handle_t b = P.dev[1]->bcs) {   // card 1's copy engine writes them into card 0's memory
-      ZE_CHECK(zeCommandListAppendMemoryCopy(b, local, staging, size_t(rows) * tap_row, nullptr, 0, nullptr));
-      if (zeCommandListHostSynchronize(b, tmo) != ZE_RESULT_SUCCESS)
-        fail("card 1's copy of the drafter's taps did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
-    } else {
-      q().cards[0]->imm.copy(local, staging, size_t(rows) * tap_row);
-    }
+    df_taps_to_card0(local, staging, size_t(rows) * tap_row, P.dev[1]->bcs, tmo);
     const auto t1 = std::chrono::steady_clock::now();
     if (!q4_project_wide(*drafter_, D.cx, D.kc, D.s, q().cards[0]->desc, max_len_, D.tp[wide][0].rows, local, at, rows)) {
       drafter_project(local, at, rows);
@@ -830,13 +861,28 @@ void Qwen4ExpTpEngine::prefill(const std::vector<uint32_t>& ids, uint32_t chunk)
     const Q4TpPrefill& t0 = P.dev[0]->tp[wide][last_h];
     const Q4TpPrefill& t1 = P.dev[1]->tp[wide][last_h];
     const size_t f = (size_t(t0.rows) + last_C - 1) * d.hidden;   // slice 1, the last row
-    P.dev[0]->cx.copy(reinterpret_cast<uint16_t*>(t0.fold[last_slot]) + f,
-                      reinterpret_cast<const uint16_t*>(t1.fold[last_slot]) + f, size_t(d.hidden) * 2);
     const size_t hr = size_t(last_C - 1) * d.hc_n() * 2, ir = size_t(last_C - 1) * d.hc * 4;
-    P.dev[0]->cx.copy(static_cast<uint8_t*>(t0.H ? t0.H : P.dev[0]->s.H.ptr()) + hr,
-                      static_cast<const uint8_t*>(t1.H ? t1.H : P.dev[1]->s.H.ptr()) + hr, size_t(d.hc_n()) * 2);
-    P.dev[0]->cx.copy(static_cast<uint8_t*>(t0.inj ? t0.inj : P.dev[0]->s.inj.ptr()) + ir,
-                      static_cast<const uint8_t*>(t1.inj ? t1.inj : P.dev[1]->s.inj.ptr()) + ir, size_t(d.hc) * 4);
+    uint16_t* const f0 = reinterpret_cast<uint16_t*>(t0.fold[last_slot]) + f;
+    const uint16_t* const f1 = reinterpret_cast<const uint16_t*>(t1.fold[last_slot]) + f;
+    uint8_t* const h0 = static_cast<uint8_t*>(t0.H ? t0.H : P.dev[0]->s.H.ptr()) + hr;
+    const uint8_t* const h1 = static_cast<const uint8_t*>(t1.H ? t1.H : P.dev[1]->s.H.ptr()) + hr;
+    uint8_t* const i0 = static_cast<uint8_t*>(t0.inj ? t0.inj : P.dev[0]->s.inj.ptr()) + ir;
+    const uint8_t* const i1 = static_cast<const uint8_t*>(t1.inj ? t1.inj : P.dev[1]->s.inj.ptr()) + ir;
+    const size_t fb = size_t(d.hidden) * 2, hb = size_t(d.hc_n()) * 2, ib = size_t(d.hc) * 4;
+    if (!opt_.host_landing) {
+      P.dev[0]->cx.copy(f0, f1, fb);
+      P.dev[0]->cx.copy(h0, h1, hb);
+      P.dev[0]->cx.copy(i0, i1, ib);
+    } else {   // no peer read: card 1 copies the three into its (idle, drained) x stage, then card 0 from there
+      uint8_t* const b = P.dev[1]->stage_x->as<uint8_t>();
+      P.dev[1]->cx.copy(b, f1, fb);
+      P.dev[1]->cx.copy(b + fb, h1, hb);
+      P.dev[1]->cx.copy(b + fb + hb, i1, ib);
+      P.dev[1]->cx.wait();
+      P.dev[0]->cx.copy(f0, b, fb);
+      P.dev[0]->cx.copy(h0, b + fb, hb);
+      P.dev[0]->cx.copy(i0, b + fb + hb, ib);
+    }
   }
   for (auto& c : q().cards)   // the head pass reads and writes the card's Control (device memory): the host's in
     c->imm.copy(c->buffers.control.ptr(), c->ctl_host.ptr(), sizeof(Control));
@@ -1095,13 +1141,7 @@ void Qwen4ExpTpEngine::prefill_runs(std::span<const PrefillRunIn> runs) {
       if (prefill_sizes(q().cards[0]->desc, max_len_, D.tp[wide][0].rows).xg < size_t(prefill::pad256(rows)) * tap_row)
         bad("the pass scratch holds fewer than the drafter's tapped rows");
       const uint8_t* staging = df_staging_->as<uint8_t>() + size_t(stage0[kk]) * tap_row;
-      if (ze_command_list_handle_t b = P.dev[1]->bcs) {
-        ZE_CHECK(zeCommandListAppendMemoryCopy(b, local, staging, size_t(rows) * tap_row, nullptr, 0, nullptr));
-        if (zeCommandListHostSynchronize(b, tmo) != ZE_RESULT_SUCCESS)
-          fail("card 1's copy of the drafter's taps did not finish within " + std::to_string(opt_.timeout_ms) + " ms");
-      } else {
-        q().cards[0]->imm.copy(local, staging, size_t(rows) * tap_row);
-      }
+      df_taps_to_card0(local, staging, size_t(rows) * tap_row, P.dev[1]->bcs, tmo);
       if (!q4_project_wide(*drafter_, D.cx, D.kc, D.s, q().cards[0]->desc, max_len_, D.tp[wide][0].rows, local,
                            df_from[kk], rows)) {
         drafter_project(local, df_from[kk], rows);

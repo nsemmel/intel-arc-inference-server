@@ -21,8 +21,9 @@ namespace runtime {
 struct TpEngine::Card {
   // `wide_seqs`: the sequences of an engine with the 16- and 32-row lists (0: none) - their landing and counters, the
   // folded row and the decode scratch at their rows, every sequence's pending delta-net rows.
+  // `host_land`: the landings in pinned host memory (TpOptions::host_landing), else in this card's VRAM.
   Card(l0::Context& c, loader::LoadedModel m, uint32_t max_len, KvCache kv, const tp::Layout& L, bool folded,
-       bool tap_on, uint32_t wide_seqs = 0)
+       bool tap_on, uint32_t wide_seqs = 0, bool host_land = false)
       : ctx(c),
         model(std::move(m)),
         persist(c, max_len, *model.desc, kv, l0::MemKind::Device),
@@ -33,7 +34,7 @@ struct TpEngine::Card {
         imm(l0::CmdList::immediate(c)),
         ctl_host(c, l0::MemKind::Host, sizeof(Control)),
         ctl(ctl_host.as<Control>()),
-        land(c, l0::MemKind::Device, sizes(L, folded, tap_on).land, 4096),
+        land(c, host_land ? l0::MemKind::Host : l0::MemKind::Device, sizes(L, folded, tap_on).land, 4096),
         send_ctr(c, l0::MemKind::Device, sizes(L, folded, tap_on).send_ctr),
         fold_ctr(c, l0::MemKind::Device, sizes(L, folded, tap_on).fold_ctr),
         state(c, l0::MemKind::Device, sizes(L, folded, tap_on).state),
@@ -41,8 +42,8 @@ struct TpEngine::Card {
         own(folded ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on, wide_seqs).own)
                    : nullptr),
         tap(tap_on ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on).tap) : nullptr),
-        land_w(wide_seqs ? std::make_unique<l0::Mem>(c, l0::MemKind::Device, sizes(L, folded, tap_on, wide_seqs).land_w,
-                                                     4096)
+        land_w(wide_seqs ? std::make_unique<l0::Mem>(c, host_land ? l0::MemKind::Host : l0::MemKind::Device,
+                                                     sizes(L, folded, tap_on, wide_seqs).land_w, 4096)
                          : nullptr),
         send_ctr_w(wide_seqs ? std::make_unique<l0::Mem>(c, l0::MemKind::Device,
                                                          sizes(L, folded, tap_on, wide_seqs).send_ctr_w)

@@ -181,6 +181,11 @@ const std::set<std::string>& tp_decode_names() {
         out.insert(kernels::gdn_step_defer_variant(1, folded.gdn_layers, folded.gdn_k_heads, folded.gdn_v_heads));
         for (uint32_t M = 2; M <= kTpDraftRows; ++M) draft(out, folded, h, kv8, rank, M, true, true);
       }
+    // the host route's twin of every crossing (TpOptions::host_landing; kernels::tp_land_host)
+    Names twins;
+    for (const std::string& n : out)
+      if (n.starts_with("tp_cross_")) twins.insert(kernels::tp_land_host(n));
+    out.merge(twins);
     return out;
   }();
   return names;

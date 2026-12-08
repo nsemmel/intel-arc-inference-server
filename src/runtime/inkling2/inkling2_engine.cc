@@ -12,6 +12,7 @@
 
 #include "kernels/dflash_kernels.h"
 #include "kernels/inkling2_kernels.h"
+#include "kernels/tp_kernels.h"
 #include "loader/dflash_repack.h"
 #include "loader/lm_head_int8.h"
 #include "runtime/dflash/dflash_control.h"
@@ -67,7 +68,7 @@ Engine::Engine(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, u
       kv8_(kv8), int8_pass_(int8_pass), stage_(stage), tp_(tp), share_(stage_share(desc_, weights_, stage)),
       buffers_(ctx, pool.seqs > 1 ? pool_sizes(desc_, weights_, pool, draft, prefill_rows, kv8, int8_pass, tp)
                                   : sizes(desc_, weights_, max_len, draft, prefill_rows, kv8, int8_pass, stage, tp),
-               weights_, share_),
+               weights_, share_, tp.host),
       ctrl_(static_cast<Control*>(buffers_.persistent.control.ptr())), queue_(ctx), kv_rows_(max_len) {
   if (pool.seqs > 1) {
     const uint32_t n = pool.seqs;
@@ -847,7 +848,8 @@ void Engine::record_candidate_head(l0::CmdList& list, uint32_t m) {
 void Engine::record_all_reduce(l0::CmdList& list, uint32_t m, const void* part, void* sum) {
   static_assert(kTpFoldG == k::kTpFoldG);
   const auto& t = buffers_.tp;
-  const auto cross = k::tp_cross(m, tp_.rank);
+  const std::string cross = tp_.host ? kernels::tp_land_host(std::string(k::tp_cross(m, tp_.rank)))
+                                     : std::string(k::tp_cross(m, tp_.rank));
   const std::string stage = profile_stage_;
   profile_stage_ = "all-reduce";
   const bool wide = m > kRows;   // the 16-row step's own landing (TP_MROWS 16)

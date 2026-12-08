@@ -55,6 +55,9 @@ struct TpPfHostSizes {
   [[=gs::scratch]] size_t ctl = 0;
   [[=gs::scratch]] size_t ids = 0;
   [[=gs::scratch]] size_t hctl = 0;
+  // the host route's staged halves (TpOptions::host_landing, pinned host memory, outside the device plan): named for
+  // the buffers check; TpPrefill sizes them from `land` where it allocates them
+  [[=gs::scratch]] size_t stage = 0;
 };
 static_assert(gs::sizes_problem<TpPfDeviceSizes, EngineSnap>().empty(), gs::sizes_problem<TpPfDeviceSizes, EngineSnap>());
 static_assert(gs::sizes_problem<TpPfHostSizes, EngineSnap>().empty(), gs::sizes_problem<TpPfHostSizes, EngineSnap>());

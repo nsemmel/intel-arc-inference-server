@@ -87,6 +87,11 @@ std::set<std::string> tp_bound(const model::Qwen4ExpDesc& d) {
   model::Qwen4ExpDesc k = d;
   k.kv8 = true;
   for (const std::string& v : tp_bound_kv(k)) b.insert(v);
+  // the host route binds every landing reader's _LH twin (kq::tp_reads_landing, CMakeLists.txt q4_tp_kernel)
+  std::set<std::string> twins;
+  for (const std::string& v : b)
+    if (kq::tp_reads_landing(v)) twins.insert(kernels::tp_land_host(v));
+  b.merge(twins);
   return b;
 }
 std::set<std::string> tp_bound_kv(const model::Qwen4ExpDesc& d) {

@@ -70,9 +70,12 @@ class DFlashDrafter final : public TapDrafter {
   // int8 head (`target.head`, read by the rerank); the layers' list over `layers_control`, the head's over
   // `head_control` (its drafts land there). Once, in place of attach_target. A pair of lists a session: session s's
   // over its request's Controls `layers_control[s]` / `head_control[s]` (one each without add_turn_sessions).
+  // `host` (the host route: the cards cannot access each other's memory): the selector weights move through host
+  // memory, the layers' list stages its rows and candidates in host memory for the head's list, and the head's list
+  // binds its own copies of each session's control block and readback on its card (DFlashHeadSide).
   void attach_split(l0::Context& layers, l0::Context& head, const DFlashTarget& target,
                     const std::vector<const l0::Mem*>& layers_control, const std::vector<const l0::Mem*>& head_control,
-                    uint32_t max_len);
+                    uint32_t max_len, bool host = false);
   // the split draft: `layers` runs the layers' list on its card, then `head` the head's list on the other - each
   // waits for its list
   const DFlashDraftOut& draft_with(const std::function<void(l0::CmdList&)>& layers,

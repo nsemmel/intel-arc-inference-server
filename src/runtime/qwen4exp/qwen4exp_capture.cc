@@ -402,6 +402,7 @@ class Walk {
                                       ? kq::draft_variants(true, sh())
                                       : std::vector<std::string>{kq::mtp_variant(M_, false, sh())})
         need.push_back(v);
+    need = kq::tp_landing_twins(std::move(need), tp_->link->land_host);
     for (const std::string& v : kq::kv8_variants(need, d_.kv8))
       require(std::ifstream(kernels::path(v)).good(),
               v + " is not compiled (" + kernels::path(v) + "): build with B70_Q4EXP=ON and B70_TP=ON");
@@ -426,7 +427,9 @@ class Walk {
     slices_ = 1;
   }
 
-  l0::Kernel& kernel(const std::string& variant, const char* entry, uint32_t wg) {
+  l0::Kernel& kernel(const std::string& name, const char* entry, uint32_t wg) {
+    // the host route: a landing reader's _LH twin (kq::tp_reads_landing; the TpLink's landing is host memory)
+    const std::string variant = kq::tp_landing_twins({name}, tp_ && tp_->link && tp_->link->land_host)[0];
     auto it = step_.modules.find(variant);
     if (it == step_.modules.end())
       it = step_.modules.emplace(variant, std::make_unique<l0::Module>(ctx_, kernels::path(variant))).first;
@@ -1321,7 +1324,10 @@ class Walk {
       launch(k, d_.hidden / 16, M_);
     }
     // tp's draft step: x is the step's normed row - the other card's half of the head reads it from here
-    if (tp_ && spec_.kind == ListKind::Draft) step_.list.barrier_signal(tp_->draft_ready);
+    if (tp_ && spec_.kind == ListKind::Draft) {
+      if (tp_->x_stage) step_.list.copy(tp_->x_stage, b_->x.ptr(), size_t(d_.hidden) * 2);   // the host route's stage
+      step_.list.barrier_signal(tp_->draft_ready);
+    }
     if (lm) head_half(logits);
   }
 
@@ -1574,7 +1580,7 @@ class Walk {
   void draft_head_half() {
     require(M_ == 1 && spec_.draft < kMaxDraft, "a draft step is M = 1, index < kMaxDraft");
     step_.list.wait_event(tp_->draft_ready);
-    step_.list.copy(b_->x.ptr(), tp_->peer_x, size_t(d_.hidden) * 2);
+    step_.list.copy(b_->x.ptr(), tp_->x_stage ? tp_->x_stage : tp_->peer_x, size_t(d_.hidden) * 2);
     layer_ = -2;
     ctrl_ = tp_->draft_ctl;
     head_half(at(b_->logits, size_t(spec_.draft) * c_.vocab * 4));

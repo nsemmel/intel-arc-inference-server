@@ -58,8 +58,8 @@
 // the MTP head (the model loaded with it: whole on card 1, the Split placement): the MTP
 // draft / verify / commit as Qwen4ExpEngine's. A verify at k is both cards' verify lists at M = k + 1 (the crossings at
 // M rows; card 1 adds the head's KV pass), the host merging each row's two halves as a decode step's. A draft step runs
-// the head on card 1 up to its normed row, which card 0 reads over peer access for its half of the head (a
-// cross-device event between the two lists); the host merges the two winners. A plain step is verify(0) + commit (the
+// the head on card 1 up to its normed row, which card 0 reads over peer access (on the host route: copied through a
+// pinned host stage) for its half of the head (a cross-device event between the two lists); the host merges the two winners. A plain step is verify(0) + commit (the
 // GDN slots), as on one card.
 //
 // the DFlash drafter (`drafter`, in place of the head; split, dflash::DFlashDrafter::attach_split: its layers, ring and
@@ -118,11 +118,17 @@ struct Q4TpOptions {
   uint32_t spin_limit = tp::kDefaultSpinLimit;  // flag loads a wait spins before it gives up
   bool per_row_moe = false;                     // tests / probes only: CaptureOptions::force_per_row_moe
   bool eight_rows = false;                      // tests / probes only: CaptureOptions::eight_rows (with the head)
+  // The host route: every decode crossing lands in pinned host memory both cards reach, read by the _LH twins
+  // (kernels::qwen4exp::tp_reads_landing) - for two cards without peer access. The prefill's crossings go in two
+  // copies through pinned host stages (Q4TpPrefill::host); the split DFlash drafter through its own host stages
+  // (cli::qwen4exp::Q4Drafter's `host`, DFlashDrafter::attach_split).
+  bool host_landing = false;
 };
 
 class Qwen4ExpTpEngine {
  public:
-  // `d1` is a view of d0's context; both cards must access each other's memory. `model` was loaded at the tp placement.
+  // `d1` is a view of d0's context; both cards must access each other's memory unless opt.host_landing. `model` was
+  // loaded at the tp placement.
   Qwen4ExpTpEngine(l0::Context& d0, l0::Context& d1, loader::Q4LoadedModel model, uint32_t max_len,
                    const Q4TpOptions& opt = {}, CpuExperts::Mode cpu_experts = CpuExperts::Mode::Off,
                    TapDrafter* drafter = nullptr, const CpuExperts* cpu_pool_of = nullptr);
@@ -471,6 +477,13 @@ class Qwen4ExpTpEngine {
   // (858 -> 981 ms of kernels).
   [[=gs::Outside("the drafter's prompt tap staging: the plan's drafter term counts it")]]
   std::unique_ptr<l0::Mem> df_staging_;
+  // the host route: the staged rows' way to card 0 (df_taps_to_card0)
+  [[=gs::Outside("pinned host memory: outside the device plan")]]
+  std::unique_ptr<l0::Mem> df_bounce_;
+  // the drafter's staged rows (card 1) into card 0's `local`: card 1's copy engine writes them there, or on the host
+  // route into df_bounce_, then card 0 copies them in
+  void df_taps_to_card0(void* local, const void* staging, size_t bytes, ze_command_list_handle_t card1_bcs,
+                        uint64_t tmo_ns);
   // One one-card snapshot run's pieces on the cards: (card, device pointer, host offset within the run, bytes).
   struct Piece {
     uint32_t card;

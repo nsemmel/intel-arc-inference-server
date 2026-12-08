@@ -66,7 +66,9 @@ DFlashWeights load_drafter(l0::Context& ctx, const std::string& snapshot_or_repo
                            unsigned candidate_bits = 2, unsigned candidates = 80, int tp_rank = -1);
 // the 2-bit copy (gemm_sm's layout 3, dflash_candidate_head2) of an int8 head on `ctx`'s device, its bytes
 // added to `bytes`.
-std::shared_ptr<const DeviceWeight> candidate_head2(l0::Context& ctx, const DeviceWeight& int8_head, size_t& bytes);
+// `head_ctx`: the head's own card when it is not `ctx`'s (the read back runs there: no read of the other card's memory).
+std::shared_ptr<const DeviceWeight> candidate_head2(l0::Context& ctx, const DeviceWeight& int8_head, size_t& bytes,
+                                                    l0::Context* head_ctx = nullptr);
 // The same against a target given by its parts: its descriptor, its lm_head rows and its embedding (bf16
 // [rows][hidden] on this device) - what the overload above reads off a LoadedModel; a device test passes a synthetic
 // target (tests/runtime/dflash_draft_test.cc).

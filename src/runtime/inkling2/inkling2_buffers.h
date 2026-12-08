@@ -43,7 +43,8 @@ struct HandoffBuffers {
 struct TpBuffers {
   std::unique_ptr<l0::Mem> tp_landing, tp_send_ctr, tp_sum_ctr, tp_state, tp_part, tp_landing_wide, tp_send_ctr_wide,
       tp_sum_ctr_wide;
-  TpBuffers(l0::Context& ctx, const TpSizes& sizes);
+  // `host_landing`: the host route's landings in pinned host memory (read by the _LH sums), the rest in VRAM.
+  TpBuffers(l0::Context& ctx, const TpSizes& sizes, bool host_landing);
 };
 static_assert(gs::buffers_problem<l0::Mem, WeightBuffers, WeightSizes>().empty());
 static_assert(gs::buffers_problem<l0::Mem, TpBuffers, TpSizes>().empty());
@@ -64,8 +65,9 @@ struct Buffers {
   HandoffBuffers handoff;
   TpBuffers tp;
   WeightBuffers weights;
-  // share: the card's visits (stage_share); only its layers' arenas are allocated.
-  Buffers(l0::Context& ctx, const Sizes& sizes, const loader::Inkling2WeightLayout& layout, const StageShare& share);
+  // share: the card's visits (stage_share); only its layers' arenas are allocated. tp_host: TpBuffers' host_landing.
+  Buffers(l0::Context& ctx, const Sizes& sizes, const loader::Inkling2WeightLayout& layout, const StageShare& share,
+          bool tp_host = false);
   void upload(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, unsigned threads = 0);
   // `--parallel pp`: one pass over the checkpoint into every card's arenas (a card skips the layers it does not hold).
   static void upload(std::span<const std::pair<l0::Context*, Buffers*>> cards,

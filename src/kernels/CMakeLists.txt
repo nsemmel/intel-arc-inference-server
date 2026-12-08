@@ -824,6 +824,21 @@ endif()
 #            the verify rows: TP_FOLD_SEND, tp_fold_send.h - the last work-group under a chunk sends it); tp_send is
 #            left to the slices form and the DFlash drafter
 option(B70_TP "build the tensor-parallel decode variants" ON)
+# The host route's twin of a tp_cross binary: the same build with TP_LAND_HOST=1, named <NAME>_LH
+# (kernels::tp_land_host). Its landing is pinned host memory, read with uncached loads (tp_wire.h LAND_LOAD), for
+# two cards that cannot access each other's memory.
+function(add_tp_land_host_twin NAME)
+  if(TARGET kernel_${NAME}_LH)   # a name more than one block builds
+    return()
+  endif()
+  get_property(_a GLOBAL PROPERTY B70_OCLOC_ARGS_${NAME})
+  if(NOT _a)
+    message(FATAL_ERROR "add_tp_land_host_twin(${NAME}): no add_ocloc_kernel line builds it")
+  endif()
+  cmake_parse_arguments(P "" "SOURCE" "DEFINES;DEPENDS;OPTIONS" ${_a})
+  add_ocloc_kernel(${NAME}_LH SOURCE ${P_SOURCE} DEFINES ${P_DEFINES} TP_LAND_HOST=1 OPTIONS ${P_OPTIONS}
+                   DEPENDS ${P_DEPENDS})
+endfunction()
 if(B70_TP)
   set(TP_CL ${CMAKE_CURRENT_SOURCE_DIR}/tp.cl)
   add_gemv_variant(1 5120 8192 1 1)     # qkv||z, a card's heads
@@ -864,6 +879,8 @@ if(B70_TP)
                 DEFINES TP_CROSS=1 M=1 K=5120 FOLD_G=20 S_LOC=2 FOLDED=0 RANK=${R})
     b70_variant(tp NAME tp_cross_M1_K5120_G20_S4_F_R${R} SOURCE ${TP_CL}
                 DEFINES TP_CROSS=1 M=1 K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R})
+    add_tp_land_host_twin(tp_cross_M1_K5120_G20_S2_X_R${R})
+    add_tp_land_host_twin(tp_cross_M1_K5120_G20_S4_F_R${R})
   endforeach()
   # tp_argmax_M<M>_N<rows>_U<real rows>_B<first id> (kernels::tp_argmax_variant): card 0 ids 0..124159 (all real),
   # card 1 ids 124160..248319 of which 248077 - 124160 = 123917 real (argmax.cl's VOCAB_USED mask, per half).
@@ -1138,6 +1155,7 @@ if(B70_TP AND B70_MTP)
     foreach(R 0 1)
       b70_variant(tp NAME tp_cross_M${MM}_K5120_G20_S4_F_R${R} SOURCE ${TP_CL}
                   DEFINES TP_CROSS=1 M=${MM} K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R})
+      add_tp_land_host_twin(tp_cross_M${MM}_K5120_G20_S4_F_R${R})
     endforeach()
     set(_tp_am ${CTRL_DEFINES} CTRL_OUTV=20 TP_ARGMAX=1 M=${MM} VOCAB=124160)
     b70_variant(tp NAME tp_argmax_M${MM}_N124160_U124160_B0 SOURCE ${TP_CL}
@@ -1210,6 +1228,7 @@ if(B70_TP AND B70_MTP AND B70_VERIFY_M8)
     foreach(R 0 1)
       b70_variant(tp NAME tp_cross_M${MM}_K5120_G20_S4_F_R${R} SOURCE ${TP_CL}
                   DEFINES TP_CROSS=1 M=${MM} K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R})
+      add_tp_land_host_twin(tp_cross_M${MM}_K5120_G20_S4_F_R${R})
     endforeach()
     set(_tp_am ${CTRL_DEFINES} CTRL_OUTV=20 TP_ARGMAX=1 M=${MM} VOCAB=124160)
     b70_variant(tp NAME tp_argmax_M${MM}_N124160_U124160_B0 SOURCE ${TP_CL}
@@ -1267,6 +1286,9 @@ foreach(S 1 4)
   foreach(R 0 1)
     b70_variant(dflash ROLE tp_sum ${S} ${R} NAME tp_cross_M8_K5120_G20_S${S}_F_R${R}_sum BUILD_IF DFLASH_TP_BUILT SOURCE ${TP_CL}
                      DEFINES TP_CROSS=1 M=8 K=5120 FOLD_G=20 S_LOC=${S} FOLDED=1 RANK=${R} TP_SUM=${S})
+    if(DFLASH_TP_BUILT)
+      add_tp_land_host_twin(tp_cross_M8_K5120_G20_S${S}_F_R${R}_sum)
+    endif()
   endforeach()
 endforeach()
 # the batched draft of several requests under tp - four blocks of up to 8 rows (M 32, kernels::dflash::kSeqsRows) for
@@ -1289,6 +1311,9 @@ foreach(R 0 1)
   b70_variant(dflash ROLE tp_sum 4 ${R} 32 NAME tp_cross_M32_K5120_G20_S4_F_R${R}_sum_MR32 BUILD_IF DFLASH_TP_BUILT
                    SOURCE ${TP_CL} DEFINES TP_CROSS=1 M=32 K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R} TP_SUM=4
                                            TP_MROWS=32)
+  if(DFLASH_TP_BUILT)
+    add_tp_land_host_twin(tp_cross_M32_K5120_G20_S4_F_R${R}_sum_MR32)
+  endif()
 endforeach()
 # ==== DFlash under tensor parallel (`--parallel tp --spec dflash`, Qwen3.8) ==== (end) ====
 
@@ -1639,9 +1664,11 @@ if(B70_Q4EXP AND B70_TP)
     add_ocloc_kernel(q4_moe_M1_E512_T10_D2560_I320_SH4_TP_R${R} SOURCE ${Q4_CL}/q4_moe.cl
                      DEFINES M=1 MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=320 UP_KS=4 DN_KS=1 SHARED_BF16=0 MOE_TP_PART=1
                              RANK=${R})
+    add_tp_land_host_twin(q4_moe_M1_E512_T10_D2560_I320_SH4_TP_R${R})
     add_ocloc_kernel(q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_R${R} SOURCE ${Q4_CL}/q4_moe.cl
                      DEFINES M=1 MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=320 UP_KS=4 DN_KS=1 SHARED_BF16=0 MOE_TP_PART=1
                              Q4_EXPERT_TABLE=1 RANK=${R})
+    add_tp_land_host_twin(q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_R${R})
     # under tp: the card's host-RAM half experts computed on the CPU (q4_moe.cl CPU_ROUTE; M >= 2: the union's)
     add_ocloc_kernel(q4_moe_M1_E512_T10_D2560_I320_SH4_TBL_TP_R${R}_CPU SOURCE ${Q4_CL}/q4_moe.cl
                      DEFINES M=1 MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=320 UP_KS=4 DN_KS=1 SHARED_BF16=0 MOE_TP_PART=1
@@ -1651,6 +1678,7 @@ if(B70_Q4EXP AND B70_TP)
                        DEFINES TP_CROSS=1 M=1 K=2560 FOLD_G=20 S_LOC=${S} FOLDED=0 RANK=${R} TP_SUM=1)
       add_ocloc_kernel(tp_cross_M1_K2560_G20_S${S}_X_R${R}_sum_W64 SOURCE ${TP_CL}
                        DEFINES TP_CROSS=1 M=1 K=2560 FOLD_G=20 S_LOC=${S} FOLDED=0 RANK=${R} TP_SUM=1 TP_WIRE_COLS=64)
+      add_tp_land_host_twin(tp_cross_M1_K2560_G20_S${S}_X_R${R}_sum_W64)
     endforeach()
   endforeach()
 endif()
@@ -1687,14 +1715,17 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP)
         add_ocloc_kernel(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TP_R${R} SOURCE ${Q4_CL}/q4_moe.cl
                          DEFINES M=${MM} MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=320 UP_KS=4 DN_KS=1 SHARED_BF16=0
                                  MOE_TP_PART=1 RANK=${R})
+        add_tp_land_host_twin(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TP_R${R})
         add_ocloc_kernel(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_TP_R${R} SOURCE ${Q4_CL}/q4_moe.cl
                          DEFINES M=${MM} MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=320 UP_KS=4 DN_KS=1 SHARED_BF16=0
                                  MOE_TP_PART=1 Q4_EXPERT_TABLE=1 RANK=${R})
+        add_tp_land_host_twin(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TBL_TP_R${R})
         add_ocloc_kernel(tp_cross_M${MM}_K2560_G20_S4_X_R${R}_sum SOURCE ${TP_CL}
                          DEFINES TP_CROSS=1 M=${MM} K=2560 FOLD_G=20 S_LOC=4 FOLDED=0 RANK=${R} TP_SUM=1)
         add_ocloc_kernel(tp_cross_M${MM}_K2560_G20_S4_X_R${R}_sum_W64 SOURCE ${TP_CL}
                          DEFINES TP_CROSS=1 M=${MM} K=2560 FOLD_G=20 S_LOC=4 FOLDED=0 RANK=${R} TP_SUM=1
                                  TP_WIRE_COLS=64)
+        add_tp_land_host_twin(tp_cross_M${MM}_K2560_G20_S4_X_R${R}_sum_W64)
         # The union-read MoE on the card's halves (q4_moe_finish stays the per-row binary's)
         set(_ud M=${MM} MOE_E=512 MOE_K=10 HIDDEN=2560 INTER=320 UP_KS=4 DN_KS=1 SHARED_BF16=0 MOE_TP_PART=1 RANK=${R})
         add_ocloc_kernel(q4_moe_M${MM}_E512_T10_D2560_I320_SH4_TP_R${R}_U SOURCE ${Q4_CL}/q4_moe_union.cl DEFINES ${_ud})
@@ -2342,8 +2373,10 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
     add_ocloc_kernel(tp_cross_M16_K2560_G20_S1_X_R${R}_sum_W32 SOURCE ${TP_CL}
                      DEFINES TP_CROSS=1 M=16 K=2560 FOLD_G=20 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_WIRE_COLS=32
                              TP_MROWS=16)
+    add_tp_land_host_twin(tp_cross_M16_K2560_G20_S1_X_R${R}_sum_W32)
     add_ocloc_kernel(tp_cross_M16_K5120_G40_S1_X_R${R}_sum SOURCE ${TP_CL}
                      DEFINES TP_CROSS=1 M=16 K=5120 FOLD_G=40 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_MROWS=16)
+    add_tp_land_host_twin(tp_cross_M16_K5120_G40_S1_X_R${R}_sum)
   endforeach()
   set(_tp_am CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=32 CTRL_OUT=48 CTRL_DEBUG=18 CTRL_OUTV=128 TP_ARGMAX=1 M=16 VOCAB=124160)
   add_ocloc_kernel(tp_argmax_M16_N124160_U124160_B0 SOURCE ${TP_CL} DEFINES ${_tp_am} VOCAB_USED=124160 ID_BASE=0)
@@ -2399,8 +2432,10 @@ if(B70_Q4EXP AND B70_TP AND B70_MTP AND B70_VERIFY_M8)
       _q4te_add(tp_cross_M${MM}_K2560_G20_S1_X_R${R}_sum_W32 SOURCE ${TP_CL}
                 DEFINES TP_CROSS=1 M=${MM} K=2560 FOLD_G=20 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_WIRE_COLS=32
                         TP_MROWS=16)
+      add_tp_land_host_twin(tp_cross_M${MM}_K2560_G20_S1_X_R${R}_sum_W32)
       _q4te_add(tp_cross_M${MM}_K5120_G40_S1_X_R${R}_sum SOURCE ${TP_CL}
                 DEFINES TP_CROSS=1 M=${MM} K=5120 FOLD_G=40 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_MROWS=16)
+      add_tp_land_host_twin(tp_cross_M${MM}_K5120_G40_S1_X_R${R}_sum)
       list(APPEND _q4te kernel_tp_argmax_M${MM}_N124160_U124160_B0 kernel_tp_argmax_M${MM}_N124160_U123917_B124160)
     endforeach()
     list(APPEND _q4te kernel_gemm_sm_M${MM}_K2560_N8192_S1_L0_mg kernel_gemm_sm_M${MM}_K2560_N6656_S2_L0_mg
@@ -2927,6 +2962,7 @@ if(B70_TP AND B70_MTP AND B70_VERIFY_M8 AND B70_KV8)
       # their folded rows in bf16 on the wire (tp.cl TP_WIRE_BF16, half the bytes)
       b70_variant(tp NAME tp_cross_M${MM}_K5120_G20_S4_F_R${R}_MR32_BF16 SOURCE ${TP_CL}
                   DEFINES TP_CROSS=1 M=${MM} K=5120 FOLD_G=20 S_LOC=4 FOLDED=1 RANK=${R} TP_MROWS=32 TP_WIRE_BF16=1)
+      add_tp_land_host_twin(tp_cross_M${MM}_K5120_G20_S4_F_R${R}_MR32_BF16)
     endforeach()
   endforeach()
   set(_tp_am16 CTRL_POS=0 CTRL_NACT=1 CTRL_CUR=32 CTRL_OUT=48 CTRL_DEBUG=18 CTRL_OUTV=128 TP_ARGMAX=1 M=16
@@ -4195,14 +4231,27 @@ endfunction()
 # GLOBAL PROPERTY B70_Q4_SET_TP_<set> names every binary kernels::qwen4exp::tp_decode_variants / tp_prefill_variants /
 # pf_int8_variants (the card) bind beyond the set's one-card ones - tests/kernels/qwen4exp_variant_names_test.cc holds
 # them together, the 16- and 8-row lists' too (the engine's marker for each is a set name).
+# A binary that reads a TP landing (a tp_cross sum, or the per-row MoE's q4_moe_finish - not the union or CPU-route
+# sends) also gets its host-route twin, listed beside it (kernels::qwen4exp::tp_reads_landing is the same rule).
 function(q4_tp_kernel NAME)
   set_property(GLOBAL APPEND PROPERTY B70_Q4_SET_TP_${Q4_SET} ${NAME})
+  set(_lh FALSE)
+  if(NAME MATCHES "^tp_cross_.*_sum" OR NAME MATCHES "^q4_moe_M[0-9]+_.*_TP_R[01]$")
+    set(_lh TRUE)
+    set_property(GLOBAL APPEND PROPERTY B70_Q4_SET_TP_${Q4_SET} ${NAME}_LH)
+  endif()
   get_property(_done GLOBAL PROPERTY B70_Q4_SET_KERNELS)
   if(NAME IN_LIST _done OR TARGET kernel_${NAME})
+    if(_lh)
+      add_tp_land_host_twin(${NAME})
+    endif()
     return()
   endif()
   set_property(GLOBAL APPEND PROPERTY B70_Q4_SET_KERNELS ${NAME})
   add_ocloc_kernel(${NAME} ${ARGN})
+  if(_lh)
+    add_tp_land_host_twin(${NAME})
+  endif()
 endfunction()
 function(q4_tp_bind NAME)
   set_property(GLOBAL APPEND PROPERTY B70_Q4_SET_TP_${Q4_SET} ${NAME})
@@ -5209,6 +5258,7 @@ foreach(M RANGE 1 8)
     b70_variant(inkling2 ROLE tp_cross ${M} ${R} 9 NAME tp_cross_M${M}_K2304_G9_S1_X_R${R}_sum${wire}
                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tp.cl
                 DEFINES TP_CROSS=1 M=${M} K=2304 FOLD_G=9 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 ${wire_def})
+    add_tp_land_host_twin(tp_cross_M${M}_K2304_G9_S1_X_R${R}_sum${wire})
   endforeach()
 endforeach()
 
@@ -5235,6 +5285,7 @@ foreach(M RANGE 9 16)
     b70_variant(inkling2 ROLE tp_cross ${M} ${R} 9 NAME tp_cross_M${M}_K2304_G9_S1_X_R${R}_sum_BF16_W16
                 SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/tp.cl
                 DEFINES TP_CROSS=1 M=${M} K=2304 FOLD_G=9 S_LOC=1 FOLDED=0 RANK=${R} TP_SUM=1 TP_WIRE_BF16=1 TP_MROWS=16)
+    add_tp_land_host_twin(tp_cross_M${M}_K2304_G9_S1_X_R${R}_sum_BF16_W16)
   endforeach()
 endforeach()
 b70_variant(inkling2 ROLE tp_prep NAME ink_prep_Q12KV4_D128_REL16_FUSED

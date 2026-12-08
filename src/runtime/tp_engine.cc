@@ -61,11 +61,11 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
   const std::vector<uint32_t> lens = checked_tp_slots(max_len, std::move(slot_lens), pool_pages);
   if (d1.handle() != d0.handle())
     throw std::invalid_argument("runtime::TpEngine: card 1 is not a view of card 0's Level Zero context");
-  if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0))
+  if (!opt.host_landing && (!d0.can_access_peer(d1) || !d1.can_access_peer(d0)))
     throw std::runtime_error("--parallel tp: the two cards cannot both access each other's memory "
                              "(zeDeviceCanAccessPeer 0 -> 1 / 1 -> 0), and every crossing writes the other card's "
                              "VRAM. Peer access needs the P2P-capable kernel and both cards under one root complex "
-                             "(docs/01-hardware.md)");
+                             "(docs/01-hardware.md); or land the crossings in host memory (--tp-landing host)");
   const model::ModelDesc* desc = cards[0].desc;
   if (!desc || cards[1].desc != desc)
     throw std::invalid_argument("runtime::TpEngine: the two cards' models are not one TP descriptor");
@@ -115,8 +115,10 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
   // the 16- and 32-row lists beside several sequences with a proposer (the class comment's **Sequence slots**)
   wide_ = (mtp_ || drafter_) && lens.size() > 1;
   const uint32_t wide_seqs = wide_ ? uint32_t(lens.size()) : 0;
-  cards_[0] = std::make_unique<Card>(d0, std::move(cards[0]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs);
-  cards_[1] = std::make_unique<Card>(d1, std::move(cards[1]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs);
+  cards_[0] = std::make_unique<Card>(d0, std::move(cards[0]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs,
+                                     opt.host_landing);
+  cards_[1] = std::make_unique<Card>(d1, std::move(cards[1]), max_len, kv, layout_, folded, opt.debug_resid, wide_seqs,
+                                     opt.host_landing);
   const uint32_t rows = cd(0).model.linears.at({loader::kTopLevel, model::LinearId::LmHead}).shape.N;
   for (uint32_t r = 0; r < model::kTpSize; ++r) {
     Card& c = cd(r);
@@ -131,6 +133,7 @@ TpEngine::TpEngine(l0::Context& d0, l0::Context& d1, std::array<loader::LoadedMo
     link.own = c.own ? c.own->ptr() : nullptr;
     link.state = c.state.ptr();
     link.spin_limit = opt.spin_limit;
+    link.land_host = opt.host_landing;
     // The card's real rows: card 0's half is all real, card 1's ends at the tokenizer's count (argmax.cl's mask).
     const uint32_t first = r * rows;
     link.vocab_used = desc->vocab_used > first ? std::min(rows, desc->vocab_used - first) : 0;

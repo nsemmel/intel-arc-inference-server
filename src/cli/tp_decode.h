@@ -3,8 +3,8 @@
 // b70_decode.cc validates every flag first (cli/pipeline_args.h check_tp) and hands over here before it opens a
 // device:
 //
-//   1. both cards in one Level Zero context (GPUs 0 and 1 of what the driver shows) and peer access both ways -
-//      refused before any weight is read (T4);
+//   1. both cards in one Level Zero context (GPUs 0 and 1 of what the driver shows) and peer access both ways, unless
+//      --tp-landing host - refused before any weight is read (T4);
 //   2. each card loads its own slice straight from the checkpoint (loader::load_tp; no whole-model load first),
 //      at the asked max_len, or at a small one under --max-len auto;
 //   3. --max-len auto: the largest length both cards fit (runtime::tp_max_len_that_fits over the loaded bytes),
@@ -53,6 +53,7 @@ struct TpDecodeArgs {
   model::TpCrossing crossing = runtime::kTpDefaultCrossing;
   runtime::PrefillBackend backend = runtime::PrefillBackend::L0;
   bool prefill = false;         // the prompt by prefill
+  bool host_landing = false;    // --tp-landing host: the crossings through pinned host memory (no peer access needed)
   bool bench_prefill = false;   // --prefill-length: print the pp row
   uint32_t chunk = 0;           // --prefill-chunk (0: the cap)
   bool mtp = false;             // --spec mtp / auto
@@ -67,11 +68,11 @@ int run_tp_decode(const TpDecodeArgs& a) {
   require_not_four_for_tp(l0::Context::gpu_count());
   l0::Context d0(cli::active_pair[0]);
   l0::Context d1(d0, cli::active_pair[1]);
-  if (!d0.can_access_peer(d1) || !d1.can_access_peer(d0))
+  if (!a.host_landing && (!d0.can_access_peer(d1) || !d1.can_access_peer(d0)))
     throw std::runtime_error(
         "--parallel tp: the cards cannot access each other's memory (zeDeviceCanAccessPeer 0 -> 1 and 1 -> 0), and "
         "every crossing writes the other card's VRAM. Peer access needs the P2P-capable kernel and both cards under "
-        "one root complex (docs/01-hardware.md)");
+        "one root complex (docs/01-hardware.md); --tp-landing host crosses through host memory instead");
 
   // the prefill's chunk cap (2048, or 4096 when --prefill-chunk asks for more) is planned on each card.
   runtime::PrefillPath path;
@@ -115,7 +116,9 @@ int run_tp_decode(const TpDecodeArgs& a) {
   }
   a.check_len(len);
 
-  runtime::TpEngine eng(d0, d1, std::move(cards), len, {}, a.kv);
+  runtime::TpOptions opt;
+  opt.host_landing = a.host_landing;
+  runtime::TpEngine eng(d0, d1, std::move(cards), len, opt, a.kv);
   std::print(stderr,
              "engine: --parallel tp, crossing {}; {:d} launches a card ({:d} modules / {:d}), max_len {:d}, kv cache {}{}\n",
              model::tp_crossing_name(eng.crossing()), eng.step(0).kernel_count, eng.step(0).modules.size(),

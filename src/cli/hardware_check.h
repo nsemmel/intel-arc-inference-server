@@ -45,9 +45,10 @@ using CardPair = std::array<uint32_t, 2>;
 
 // The pair of cards a two-card mode runs on: the best pair of the hardware gate (cards 0 and 1 before it ran).
 inline CardPair active_pair = {0, 1};
-// Set by b70-serve for --parallel replica before the gate runs: each card runs its own model copy and nothing
-// crosses between them, so the gate pairs two visible cards without peer access. pp and tp leave it false and keep
-// the check; three or four cards still need peer access to pair.
+// Set before the gate runs, for two runs that cross nothing between the cards' memories: b70-serve's --parallel
+// replica (each card runs its own model copy) and the CLIs' --tp-landing host (every crossing lands in pinned host
+// memory, runtime::TpOptions::host_landing). The gate then pairs two visible cards without peer access. pp and the
+// peer route leave it false and keep the check; three or four cards still need peer access to pair.
 inline bool allow_pair_without_peer = false;
 
 struct Hardware {
@@ -151,7 +152,8 @@ inline std::vector<CardPair> select_best_pairs(uint32_t n_gpus, const std::vecto
     if (!peer_both(peer, 0, 1) && !allow_pair_without_peer)
       throw std::runtime_error("two GPUs visible but they cannot access each other's memory (zeDeviceCanAccessPeer is "
                                "false; docs/01-hardware.md) - b70 needs peer access between its two cards; run on one "
-                               "with ZE_AFFINITY_MASK=0 (or two copies with --parallel replica)");
+                               "with ZE_AFFINITY_MASK=0 (or two copies with --parallel replica; for --parallel tp, "
+                               "--tp-landing host)");
     return {{0, 1}};
   }
   if (n_gpus == 3) {

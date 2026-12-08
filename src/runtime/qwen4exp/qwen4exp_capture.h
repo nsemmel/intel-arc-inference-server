@@ -173,6 +173,9 @@ struct Q4TpBinding {
   void* slots = nullptr;                   // fp32 [11][rows][2560]: the MoE's slots
   ze_event_handle_t draft_ready = nullptr; // the head's card signals, the other card waits (draft steps)
   const void* peer_x = nullptr;            // the head card's x (the other card's draft step reads it over peer access)
+  // The host route (no peer access): the head card copies x here (pinned host memory) before draft_ready, and the
+  // other card's draft step copies it from here instead of from peer_x. Null on the peer route.
+  void* x_stage = nullptr;
   void* draft_ctl = nullptr;               // the other card's draft Control (its half's winner)
 };
 

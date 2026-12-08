@@ -253,11 +253,15 @@ struct Flags {
                "exactly what it is alone; Qwen3.8's --spec dflash: a drafter on each card,\n"
                "--max-num-seqs 2.\n"
                "tp (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini): every layer split\n"
-               "over both cards (needs peer access) - one request at a time, faster (the Qwen4\n"
-               "family: or --max-num-seqs 2 to 4); --spec auto / mtp / dflash.\n"
+               "over both cards (needs peer access, or --tp-landing host) - one request at a time,\n"
+               "faster (the Qwen4 family: or --max-num-seqs 2 to 4); --spec auto / mtp / dflash.\n"
                "replica-tp / replica-pp (four cards): two pairs of cards behind one server, each pair\n"
                "tp (every model but Kolibri-1) or pp (the Qwen4 family) - --max-num-seqs up to 16.")]]
   std::string parallel = "auto";
+  [[=Help("peer|host", "--parallel tp: where a crossing lands. peer (the default): the other\n"
+                       "card's VRAM (needs peer access); host: pinned host memory both cards\n"
+                       "reach, for cards without peer access. Not for pp.")]]
+  std::string tp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N) (auto: the split whose heavier card\n"
                     "holds the fewest bytes). An override, for experiments; it implies pp.")]]
   Arg<std::string> pipeline_split{"auto"};
@@ -825,7 +829,7 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
         if (draft)
           set_depth_costs(checkpoint.dflash() ? std::span<const ri::DepthCost>(ri::kTpDflashCosts)
                                               : std::span<const ri::DepthCost>(ri::kTpCosts));
-        ri::TpEngine engine(d0, c1, checkpoint, pool, draft, ri::kPrefillRows, kv8, int8_pass);
+        ri::TpEngine engine(d0, c1, checkpoint, pool, draft, ri::kPrefillRows, kv8, int8_pass, f.tp_landing == "host");
         for (uint32_t i = 0; i < 2; ++i)
           std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                              i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -879,7 +883,13 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     if (draft)
       set_depth_costs(checkpoint.dflash() ? (is_tp ? std::span<const ri::DepthCost>(ri::kTpDflashCosts) : ri::kPpDflashCosts)
                                           : is_tp ? std::span<const ri::DepthCost>(ri::kTpCosts) : ri::kPpCosts);
-    E engine(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass);
+    E engine = [&] {
+      if constexpr (std::is_same_v<E, ri::TpEngine>) {   // the host route reaches tp only (pp keeps its peer check)
+        return E(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass, f.tp_landing == "host");
+      } else {
+        return E(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass);
+      }
+    }();
     for (uint32_t i = 0; i < 2; ++i)
       std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                          i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -1436,11 +1446,12 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
       return loader::load_drafter(cq::Q4Drafter::card(ctx, da.pipe.tp()), a.dflash.model, df_target,
                                   *model.parts[0].embed, da.df_format);
     }();
-    drafter.emplace(ctx, model, da.pipe.tp(), std::move(w), s.max_len, a.dflash.max_k);
+    drafter.emplace(ctx, model, da.pipe.tp(), std::move(w), s.max_len, a.dflash.max_k, da.host_landing);
   }
   if (da.pipe.tp()) {   // tensor parallel - every layer's half on each card (Qwen4ExpTpEngine)
-    runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len, {}, da.host_experts,
-                                               drafter ? &drafter->d : nullptr);
+    runtime::qwen4exp::Qwen4ExpTpEngine engine(*c0, *c1, std::move(model), s.max_len,
+                                               runtime::qwen4exp::Q4TpOptions{.host_landing = da.host_landing},
+                                               da.host_experts, drafter ? &drafter->d : nullptr);
     if (drafter) drafter->attach(engine, ctx, s.max_len);
     engine.prepare_prefill();   // both cards' prefill scratch and the binaries' check at load, not in a request
     using Q4TpAdapter = cli::pp::PipelineEngineAdapterT<runtime::qwen4exp::Qwen4ExpTpEngine>;
@@ -2416,7 +2427,13 @@ int run(int argc, char** argv) {
                  recorder.sessions(), recorder.recording_bytes() / 1e6);
     }
   }
-  cli::allow_pair_without_peer = f.parallel == "replica";
+  // --tp-landing, before any family's dispatch (each opens the two-card gate)
+  if (f.tp_landing != "peer" && f.tp_landing != "host")
+    throw std::runtime_error("--tp-landing expects peer or host, got '" + f.tp_landing + "'");
+  if (f.tp_landing == "host" && f.parallel != "tp")
+    throw std::runtime_error("--tp-landing host belongs to --parallel tp");
+  cli::allow_pair_without_peer = f.parallel == "replica" || f.tp_landing == "host";
+  if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
   // replica) - dispatched before the Qwen family's.
   if (cli::inkling2::is_inkling2(path)) {
@@ -2727,6 +2744,7 @@ int run(int argc, char** argv) {
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
+    qa.host_landing = f.tp_landing == "host";
     qs.mtp_k = mtp_k;       // the deepest K; the server picks each iteration's (options.mtp_adaptive)
     qs.dflash = dflash;     // --spec dflash: the drafter in place of the head
     qa.load_mtp = qs.loads_head();
@@ -2823,6 +2841,7 @@ int run(int argc, char** argv) {
     ts.prefix_cache_gb = prefix_cache_gb;
     ts.eos = eos;
     ts.dflash = dflash;
+    ts.host_landing = f.tp_landing == "host";
     ts.dflash_lookup = spec.kind == cli::SpecKind::DFlash;
     ts.max_num_seqs = max_num_seqs;
     if (pipe.pairs()) return serve_tp_pairs(ts, hw.pairs, options, tokenizer, chat_template);
