@@ -1,6 +1,7 @@
 #pragma once
 // The CLIs run on 1, 2 or 4 Intel Arc Pro B70/B65 cards (with 3 visible, the best P2P pair is used).
-// Multi-card modes require same card model and bidirectional peer access per pair. All cards use the B70's
+// Multi-card modes require same card model and bidirectional peer access per pair (b70-serve --parallel replica on
+// two cards: the same model only). All cards use the B70's
 // kernels and grid shapes.
 #include <algorithm>
 #include <array>
@@ -44,6 +45,10 @@ using CardPair = std::array<uint32_t, 2>;
 
 // The pair of cards a two-card mode runs on: the best pair of the hardware gate (cards 0 and 1 before it ran).
 inline CardPair active_pair = {0, 1};
+// Set by b70-serve for --parallel replica before the gate runs: each card runs its own model copy and nothing
+// crosses between them, so the gate pairs two visible cards without peer access. pp and tp leave it false and keep
+// the check; three or four cards still need peer access to pair.
+inline bool allow_pair_without_peer = false;
 
 struct Hardware {
   uint32_t cards = 0;       // active cards usable by the engine: 1, 2 or 4
@@ -143,10 +148,10 @@ inline std::vector<CardPair> select_best_pairs(uint32_t n_gpus, const std::vecto
   if (out_bw) out_bw->clear();
   if (n_gpus <= 1) return {};
   if (n_gpus == 2) {
-    if (!peer_both(peer, 0, 1))
+    if (!peer_both(peer, 0, 1) && !allow_pair_without_peer)
       throw std::runtime_error("two GPUs visible but they cannot access each other's memory (zeDeviceCanAccessPeer is "
                                "false; docs/01-hardware.md) - b70 needs peer access between its two cards; run on one "
-                               "with ZE_AFFINITY_MASK=0");
+                               "with ZE_AFFINITY_MASK=0 (or two copies with --parallel replica)");
     return {{0, 1}};
   }
   if (n_gpus == 3) {

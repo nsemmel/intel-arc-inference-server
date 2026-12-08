@@ -38,7 +38,7 @@ The maximum core clock is 2.8 GHz over 32 Xe-cores. The matrix-engine section be
 ## Arc Pro B65
 
 The Arc Pro B65 runs the B70's kernel binaries with the same grid sizes. This engine has yet to be tested
-on a B65. Two visible cards must be the same model and have peer access in both directions. To use a single
+on a B65. Two visible cards must be the same model, and have peer access in both directions except under `--parallel replica`. To use a single
 card in a mixed system, select it with `ZE_AFFINITY_MASK`.
 
 ## Memory bandwidth
@@ -202,7 +202,8 @@ The numbers in this document were measured on a machine with two B70s on PCIe 3.
 Peer-to-peer access (P2P: one card writing straight into the other's memory over PCIe, without bouncing through
 host RAM) needs a kernel that supports it natively - mainline Linux 7.4.0-rc2 does; earlier kernels needed a patch -
 and both cards under one PCIe root complex. The hardware check refuses two visible cards that cannot both reach each
-other's memory, with the advice to run on one card with `ZE_AFFINITY_MASK=0`. Both two-card modes use it:
+other's memory, with the advice to run on one card with `ZE_AFFINITY_MASK=0` or two copies with `--parallel replica`,
+which crosses nothing between the cards. The other two-card modes use it:
 
 - tensor parallel (every layer split across both cards): each card writes its partial results straight into the
   other card's memory every layer;

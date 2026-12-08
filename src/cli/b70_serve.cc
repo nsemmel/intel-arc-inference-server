@@ -348,7 +348,7 @@ void usage() {
              "  the int8 lm_head, the drafter's form, the speculative cost tables, the tokenizer, the chat\n"
              "  template and the generation defaults (the snapshot's) - the engine decides; what does not fit\n"
              "  is refused at startup, naming why. Cards: Intel Arc Pro B70 or B65. Two cards must be\n"
-             "  the same model with peer access. ZE_AFFINITY_MASK picks which the driver shows.\n"
+             "  the same model, with peer access except under --parallel replica. ZE_AFFINITY_MASK picks which the driver shows.\n"
              "\n"
              "{}",
              cli::flags::help<Flags>(18));
@@ -2416,6 +2416,7 @@ int run(int argc, char** argv) {
                  recorder.sessions(), recorder.recording_bytes() / 1e6);
     }
   }
+  cli::allow_pair_without_peer = f.parallel == "replica";
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
   // replica) - dispatched before the Qwen family's.
   if (cli::inkling2::is_inkling2(path)) {

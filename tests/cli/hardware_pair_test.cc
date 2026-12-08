@@ -152,6 +152,25 @@ int main() {
     CHECK(cli::card_line(ok, 0).ends_with(", 32.5 GB, GuC interface 1.46.0"));
   }
 
+  // 9. Two cards without peer access: refused unless cli::allow_pair_without_peer (b70-serve --parallel replica), then
+  //    paired; three such cards still refuse.
+  {
+    const auto gpus2 = std::vector<l0::GpuInfo>(2, make_b70());
+    const std::vector<std::vector<bool>> none2(2, std::vector<bool>(2, false));
+    CHECK(!cli::allow_pair_without_peer);
+    CHECK(says([&] { (void)cli::check_hardware(gpus2, none2, {}); }, "cannot access each other's memory"));
+    cli::allow_pair_without_peer = true;
+    const auto hw = cli::check_hardware(gpus2, none2, {});
+    CHECK_EQ(hw.cards, 2u);
+    CHECK_EQ(hw.pairs.size(), 1u);
+    CHECK_EQ(hw.pairs[0][0], 0u);
+    CHECK_EQ(hw.pairs[0][1], 1u);
+    const auto gpus3 = std::vector<l0::GpuInfo>(3, make_b70());
+    const std::vector<std::vector<bool>> none3(3, std::vector<bool>(3, false));
+    CHECK(says([&] { (void)cli::check_hardware(gpus3, none3, {}); }, "three GPUs visible but no two"));
+    cli::allow_pair_without_peer = false;
+  }
+
   std::printf("hardware_pair_test: all 3-card and 4-card pairing checks passed\n");
   return 0;
 }

@@ -326,7 +326,7 @@ enumerated at all. The engine respects it and never sets it, and under a mask ev
 Before any weight is read, the hardware gate (`cli/hardware_check.h`) checks what the driver shows: one or two Intel
 Arc Pro B70s (vendor 0x8086, device id 0xE223; a B65 runs with a note that it is untested, a B60 only under
 ALLOW_B60_EXPERIMENT=1 with the experimental disclaimer), the Xe-core count the
-kernels are built for (32), and peer access both ways when there are two cards. The fit checks that run before a
+kernels are built for (32), and peer access both ways when there are two cards (except `b70-serve --parallel replica`). The fit checks that run before a
 device opens use the memory sizes the gate read from the cards.
 
 ### What makes this hard
