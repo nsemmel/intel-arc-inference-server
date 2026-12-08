@@ -40,6 +40,9 @@ inline constexpr uint32_t kPrefillRows = 4096, kPrefillAttentionRows = 2048, kPr
 struct Stage {
   uint32_t first = 0, end = model::Inkling2Desc::visit_count;
   bool taps = false;
+  // The host route (PpEngine's host_landing, cards without peer access): the hand-off's landings in pinned host
+  // memory, written and read by copies only.
+  bool host = false;
   bool whole() const { return first == 0 && end == model::Inkling2Desc::visit_count; }
   bool head() const { return end == model::Inkling2Desc::visit_count; }
 };

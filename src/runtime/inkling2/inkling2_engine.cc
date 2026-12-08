@@ -68,7 +68,7 @@ Engine::Engine(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, u
       kv8_(kv8), int8_pass_(int8_pass), stage_(stage), tp_(tp), share_(stage_share(desc_, weights_, stage)),
       buffers_(ctx, pool.seqs > 1 ? pool_sizes(desc_, weights_, pool, draft, prefill_rows, kv8, int8_pass, tp)
                                   : sizes(desc_, weights_, max_len, draft, prefill_rows, kv8, int8_pass, stage, tp),
-               weights_, share_, tp.host),
+               weights_, share_, tp.host, stage.host),
       ctrl_(static_cast<Control*>(buffers_.persistent.control.ptr())), queue_(ctx), kv_rows_(max_len) {
   if (pool.seqs > 1) {
     const uint32_t n = pool.seqs;

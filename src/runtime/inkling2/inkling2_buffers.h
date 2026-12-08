@@ -38,7 +38,8 @@ struct PrefillBuffers {
 };
 struct HandoffBuffers {
   std::unique_ptr<l0::Mem> landing, prefill_landing, prefill_outbox, snapshot_shadow;
-  HandoffBuffers(l0::Context& ctx, const HandoffSizes& sizes);
+  // `host_landing` (Stage::host): the landings in pinned host memory, the rest in VRAM.
+  HandoffBuffers(l0::Context& ctx, const HandoffSizes& sizes, bool host_landing);
 };
 struct TpBuffers {
   std::unique_ptr<l0::Mem> tp_landing, tp_send_ctr, tp_sum_ctr, tp_state, tp_part, tp_landing_wide, tp_send_ctr_wide,
@@ -65,9 +66,10 @@ struct Buffers {
   HandoffBuffers handoff;
   TpBuffers tp;
   WeightBuffers weights;
-  // share: the card's visits (stage_share); only its layers' arenas are allocated. tp_host: TpBuffers' host_landing.
+  // share: the card's visits (stage_share); only its layers' arenas are allocated. tp_host: TpBuffers' host_landing;
+  // pp_host: HandoffBuffers'.
   Buffers(l0::Context& ctx, const Sizes& sizes, const loader::Inkling2WeightLayout& layout, const StageShare& share,
-          bool tp_host = false);
+          bool tp_host = false, bool pp_host = false);
   void upload(l0::Context& ctx, const loader::Inkling2Checkpoint& checkpoint, unsigned threads = 0);
   // `--parallel pp`: one pass over the checkpoint into every card's arenas (a card skips the layers it does not hold).
   static void upload(std::span<const std::pair<l0::Context*, Buffers*>> cards,

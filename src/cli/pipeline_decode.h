@@ -4,7 +4,7 @@
 // and hands over here before it opens a device; the flow is b70-decode's own, per device:
 //
 //   1. both devices in one Level Zero context (GPUs 0 and 1 of what the driver shows), and
-//      peer access from device 0 to device 1 - refused before the 18 GB load (P4);
+//      peer access from device 0 to device 1, unless --pp-landing host - refused before the 18 GB load (P4);
 //   2. the whole checkpoint loaded onto device 0, as one card loads it;
 //   3. the split and max_len: the planner over the LOADED weights (runtime::pp_weights),
 //      each device's total + the reserve held to that device's memory; auto picks the
@@ -67,6 +67,7 @@ struct PipelineDecodeArgs {
   bool mtp = false;
   std::function<int(runtime::PipelineEngine&)> run_mtp;
   std::vector<uint32_t> ids_first;   // --ids beside --bench: the prompt run first (cli/ids_before_bench.h), by `prefill`
+  bool host_landing = false;   // --pp-landing host: the crossings through pinned host memory (no peer access needed)
 };
 
 template <class Redirect>
@@ -74,11 +75,12 @@ int run_pipeline_decode(const PipelineDecodeArgs& a) {
   require_two_devices(l0::Context::gpu_count());
   l0::Context d0(cli::active_pair[0]);
   l0::Context d1(d0, cli::active_pair[1]);
-  if (!d0.can_access_peer(d1))
+  if (!a.host_landing && !d0.can_access_peer(d1))
     throw std::runtime_error(
         "--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer 0 -> 1 "
         "is false), and the hand-off writes it. Peer access needs the P2P-capable kernel and "
-        "both cards under one root complex (docs/01-hardware.md)");
+        "both cards under one root complex (docs/01-hardware.md); --pp-landing host crosses through host memory "
+        "instead");
 
   loader::LoadedModel full = [&] {
     Redirect redirect;
@@ -97,12 +99,14 @@ int run_pipeline_decode(const PipelineDecodeArgs& a) {
   const uint32_t split = settled.split, len = settled.max_len;
   a.check_len(len);
 
-  std::vector<loader::LoadedModel> stages = runtime::place_stages(d0, d1, std::move(full), split);
+  std::vector<loader::LoadedModel> stages =
+      runtime::place_stages(d0, d1, std::move(full), split, /*drafter=*/false, a.host_landing);
   if (stages[0].max_len != len) {   // auto loaded at a small length: re-table both
     loader::set_max_len(d0, stages[0], len);
     loader::set_max_len(d1, stages[1], len);
   }
   runtime::PipelineOptions opt;
+  opt.host_landing = a.host_landing;
   runtime::PipelineEngine eng(d0, d1, std::move(stages), len, opt, a.kv);
   std::print(stderr,
              "engine: --parallel pp, split {:d}; device 0 layers [0, {:d}): {:d} launches,"

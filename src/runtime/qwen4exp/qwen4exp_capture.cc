@@ -1604,6 +1604,20 @@ class Walk {
     check_link();
     step_.list.wait_event(link_->event);
     step_.list.copy(b_->H.ptr(), link_->land_resid, h_bytes());
+    if (spec_.df_taps && link_->tap_stage) taps_in();
+  }
+  // The host route beside the drafter: device 0's taps of the list's rows, which its list wrote into host memory
+  // (StageLink::tap_stage, the drafter's layout), into the drafter's taps - every row's first n0 slots: the tapped
+  // layers ascend and device 0 taps the first of them. This list's own taps follow in its walk.
+  void taps_in() {
+    const std::vector<uint32_t>& t = *spec_.df_layers;
+    const uint32_t read = kq::taps_at_read(sh()) ? 1 : 0;   // layer l's tap is taken at layer l + 1's input
+    const size_t n0 = size_t(std::count_if(t.begin(), t.end(), [&](uint32_t l) { return l + read < part_.first; }));
+    if (n0 == 0) return;
+    const size_t slot = size_t(d_.hidden) * 2, row = t.size() * slot;
+    for (uint32_t m = 0; m < M_; ++m)
+      step_.list.copy(static_cast<uint8_t*>(spec_.df_taps) + m * row,
+                      static_cast<const uint8_t*>(link_->tap_stage) + m * row, n0 * slot);
   }
 
   l0::Context& ctx_;

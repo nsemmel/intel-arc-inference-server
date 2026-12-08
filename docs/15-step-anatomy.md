@@ -117,7 +117,7 @@ unit then folds both halves.
 
 With `--parallel pp`, card 0 holds the embedding and the first layers, and card 1 the rest, the output head and the
 sampler. One token is one replay of each card's list, submitted back to back; the hand-off between them is a copy or a
-peer write, and after the fence the host mirrors card 1's control block into card 0's. Decode speed is about one
+peer write (with `--pp-landing host`, a copy into pinned host memory and one out of it), and after the fence the host mirrors card 1's control block into card 0's. Decode speed is about one
 card's, since the cards take turns; the gain is memory, for models too big for one card. Prefill is a chunk pipeline:
 card 0 runs a chunk's first layers and hands its rows to card 1 while starting on the next chunk.
 

@@ -38,7 +38,7 @@ The maximum core clock is 2.8 GHz over 32 Xe-cores. The matrix-engine section be
 ## Arc Pro B65
 
 The Arc Pro B65 runs the B70's kernel binaries with the same grid sizes. This engine has yet to be tested
-on a B65. Two visible cards must be the same model, and have peer access in both directions, except under `--parallel replica` and `--parallel tp --tp-landing host`. To use a single
+on a B65. Two visible cards must be the same model, and have peer access in both directions, except under `--parallel replica`, `--parallel tp --tp-landing host` and `--parallel pp --pp-landing host`. To use a single
 card in a mixed system, select it with `ZE_AFFINITY_MASK`.
 
 ## Memory bandwidth
@@ -217,7 +217,16 @@ then lands in pinned host memory that both cards reach, read with uncached loads
 crosses in two copies through pinned host stages. Both cards map these allocations, and each stays under the 4 GiB
 limit below. They are pinned host memory outside the device memory plan, mostly the prompt pass's stages, measured a
 card at the default chunk widths: Qwen3.8-27B 168 MB, Inkling 2 Mini 415 MB, Qwen4-35B-A3B with its DFlash 2 drafter
-1.04 GB, Qwen3.8-Flash-Next 2.49 GB. `pp` has no host route and still needs peer access.
+1.04 GB, Qwen3.8-Flash-Next 2.49 GB.
+
+Pipeline parallel has a host route too: `--parallel pp --pp-landing host` (Qwen3.8, Qwen3.8-Flash-Next,
+Qwen4-35B-A3B, Inkling 2 Mini; not Kolibri-1). The hand-off's landing buffer, which the first card copies into and the
+second copies out of, is pinned host memory instead of the second card's VRAM, so every crossing is two plain copies
+ordered by the same event; no kernel reads the landing. Beside a DFlash drafter the first card's taps go through
+pinned host memory as well, and Qwen3.8's load moves the second card's layers through a 64 MiB pinned bounce. These
+allocations, computed from the buffer sizes at the widest prompt chunk: Qwen3.8-27B 84 MB (503 MB beside its DFlash 2
+drafter, whose prompt taps cross through a twin of the tap staging), Qwen4-35B-A3B 134 MB and Qwen3.8-Flash-Next
+168 MB (each about 50-90 MB more beside its drafter), Inkling 2 Mini 264 MB.
 
 The BAR is the window through which the host or the other card reaches a card's memory. A firmware resizable-BAR
 setting may cap it at 16 GB per card; the `xe` kernel driver resizes both cards' BARs to the full 32 GB when it loads.

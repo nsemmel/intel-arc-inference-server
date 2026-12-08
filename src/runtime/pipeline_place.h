@@ -11,7 +11,7 @@
 // **Load, then place.** loader::load() loads the whole checkpoint onto device 0, as it
 // always has; place_stages() then moves layers [s, layers), the final norm and lm_head to
 // device 1 (allocate there, copy card to card - device 0 writes device 1's memory, the peer
-// access the hardware gate requires - free on device 0) and leaves device 0 with the
+// access the hardware gate requires, or on the host route through pinned host memory - free on device 0) and leaves device 0 with the
 // embedding and layers [0, s). The loader is untouched, every weight on either device is
 // byte-for-byte what a single-card load makes (the copy moves bytes; nothing is re-quantised
 // or re-packed). The
@@ -47,7 +47,10 @@ size_t model_device_bytes(const loader::LoadedModel& m);
 // device 1 with lm_head, and the embedding is replicated there.
 // `drafter` (--spec dflash --parallel pp) - the DFlash drafter will draft on device 1 beside lm_head: the
 // embedding is replicated there as for the head.
+// `host` (the host route, PipelineOptions::host_landing): the moves go through pinned host memory, for two cards that
+// cannot access each other's memory.
 std::vector<loader::LoadedModel> place_stages(l0::Context& d0, l0::Context& d1,
-                                              loader::LoadedModel full, uint32_t split, bool drafter = false);
+                                              loader::LoadedModel full, uint32_t split, bool drafter = false,
+                                              bool host = false);
 
 }  // namespace runtime

@@ -33,7 +33,9 @@
 // and waits on device 1's fence (then device 0's, already done): list 0 ends with the
 // hand-off out, list 1 starts with the hand-off in (runtime::build_stage, capture.h), so the
 // two devices order themselves - no host round trip between them. The hand-off is done with
-// copies into device 1's memory and a cross-device event.
+// copies into device 1's memory and a cross-device event - or, on the host route
+// (PipelineOptions::host_landing, cards without peer access), copies into pinned host memory that device 1's list
+// copies in after the same event.
 //
 // **The token's way back.** argmax_stage2 on device 1 writes the
 // sampled id and advances `pos` in device 1's Control. After the fence the host copies
@@ -100,6 +102,10 @@ struct PipelineOptions {
   // so device 1 is artificially slow and device 0 must wait for its slots. 0: off. Also
   // set_prefill_hold_ms() between prefills.
   uint32_t prefill_hold_ms = 0;
+  // The host route, for two cards that cannot access each other's memory: every crossing goes in two copies through
+  // pinned host memory both cards reach - the hand-off's landing (decode and the prompt pass), and beside a drafter
+  // device 0's taps - instead of device 0 writing device 1's VRAM. Each copy follows its event, as on the peer route.
+  bool host_landing = false;
 };
 
 // the prefill half's state (both prefill contexts, scratches, the landing slots,
@@ -122,13 +128,18 @@ struct PipelinePrefillBase {
 
 // The hand-off buffers (pipeline_plan.h: pp_landing_layout).
 struct PipelineLink {
-  PipelineLink(l0::Context& d0, l0::Context& d1, const model::ModelDesc& d);
+  // `host` (PipelineOptions::host_landing): the landing in pinned host memory instead of device 1's VRAM.
+  PipelineLink(l0::Context& d0, l0::Context& d1, const model::ModelDesc& d, bool host = false);
   // from a layout (pp_landing_layout(resid_bytes, sumsq_bytes)) - Kolibri-1's engine,
   // which has no ModelDesc. The form above delegates to this one.
-  PipelineLink(l0::Context& d0, l0::Context& d1, const PpLandingLayout& layout);
+  PipelineLink(l0::Context& d0, l0::Context& d1, const PpLandingLayout& layout, bool host = false);
   PpLandingLayout layout;
-  l0::Mem landing;      // device 1, written only by device 0
+  l0::Mem landing;      // device 1 (the host route: pinned host memory), written only by device 0
   std::unique_ptr<l0::SyncEvent> event;
+  // The host route beside a drafter: device 0's taps, the drafter's tap buffer's layout ([kM][taps][hidden]); device
+  // 1's verify list copies device 0's columns into the drafter's buffer after the hand-off in (StageLink::tap_stage).
+  [[=gs::Outside("pinned host memory: outside the device plan")]]
+  std::unique_ptr<l0::Mem> tap_stage;
   StageLink binding() const;
   size_t bytes(uint32_t device) const;
   // Zeroes the landing buffer; resets the event.
@@ -141,7 +152,7 @@ class PipelineEngine {
  public:
   // `stages` is runtime::place_stages()'s pair (device 0's model, device 1's), both loaded at
   // `max_len`. `d1` is a view of `d0`'s context. Throws when device 0 cannot access device
-  // 1's memory (zeDeviceCanAccessPeer) - the hand-off writes it.
+  // 1's memory (zeDeviceCanAccessPeer) - the hand-off writes it - unless opt.host_landing.
   // `drafter`: a tap drafter on device 1 (its buffers at max_len), borrowed - it must outlive the engine;
   // not with the MTP head; needs device 1's stage model holding the embedding replica
   // (place_stages(..., drafter = true)). Attach it afterwards: drafter->attach_target(context(1), model(1),

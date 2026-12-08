@@ -20,6 +20,12 @@
 //             [Hook] hook from the shadows. [Head] step_head on device 1's list.
 //             [Drain] both lists idle, bounded.
 //
+// **The host route** (PipelineOptions::host_landing: cards without peer access). The landing slots are pinned host
+// memory, so the hand-off out is a copy into host memory and the hand-off in a copy from it, ordered by the same ready
+// event. Beside a drafter, device 0's walk writes its taps' columns into a pinned host twin of the tap staging
+// (tap_stage j % 2) instead of device 1's staging, and device 1 copies those columns in right after the hand-off in.
+// The back-pressure rule covers the twin as it covers the landing slot.
+//
 // **MTP.** With the head on device 1, device 1's chunk also fills the head's KV
 // after its layers, as Engine::prefill does after step_chunk: the chunk's ids into its own
 // scratch (step_mtp_kv's embed_gather reads them there), h_{pos-1} (MtpBuffers::hh row 0)
@@ -194,11 +200,12 @@ static_assert(gs::buffers_problem<l0::Mem, PfDevice, PfDeviceDecodeSizes, PfDevi
 
 struct PipelinePrefill final : PipelinePrefillBase {
   PipelinePrefill(l0::Context& d0, l0::Context& d1, const model::ModelDesc& d, uint32_t max_len,
-                  uint32_t chunk_cap)
+                  uint32_t chunk_cap, bool host)
       : cap(chunk_cap),
+        host(host),
         lay(pp_prefill_link_layout(d, chunk_cap)),
         ids(d0, l0::MemKind::Host, size_t(kDepth) * chunk_cap * 4),
-        landing(d1, l0::MemKind::Device, lay.total, kPpLandingAlign),
+        landing(d1, host ? l0::MemKind::Host : l0::MemKind::Device, lay.total, kPpLandingAlign),
         imm1(l0::CmdList::immediate(d1)) {
     dev[0] = std::make_unique<PfDevice>(d0, d, max_len, chunk_cap);
     dev[1] = std::make_unique<PfDevice>(d1, d, max_len, chunk_cap);
@@ -252,7 +259,8 @@ struct PipelinePrefill final : PipelinePrefillBase {
                         (last ? gs::buffer_bytes<l0::Mem, PpPfShadowSizes>(*this) : 0);
     c.int8 = p.int8 ? p.int8->bytes() : 0;
     c.decode_state = gs::buffer_bytes<l0::Mem, PfDeviceDecodeSizes>(p) +
-                     (last ? gs::buffer_bytes<l0::Mem, PpPfDecodeSizes>(*this) : 0);
+                     (last ? gs::buffer_bytes<l0::Mem, PpPfDecodeSizes>(*this) : 0) -
+                     (last && host ? landing.size() : 0);   // the host route's landing is host memory
     return c;
   }
 
@@ -282,9 +290,10 @@ struct PipelinePrefill final : PipelinePrefillBase {
   uint32_t* ids_of(uint32_t j) const { return ids.as<uint32_t>() + size_t(j % kDepth) * cap; }
 
   uint32_t cap;         // the chunk cap every per-chunk buffer here has
+  bool host;            // the host route (PipelineOptions::host_landing)
   PpPfLinkLayout lay;
   l0::Mem ids;          // Host [kDepth][cap] u32: device 0's embed input, by chunk parity
-  l0::Mem landing;      // device 1, written only by device 0
+  l0::Mem landing;      // device 1 (the host route: pinned host memory), written only by device 0
   l0::CmdList imm1;
   std::array<std::unique_ptr<l0::SyncEvent>, kDepth> ready;   // device 0 -> 1, per slot
   std::array<std::unique_ptr<l0::SyncEvent>, kDepth> hold;    // the back-pressure test's hook
@@ -300,9 +309,16 @@ struct PipelinePrefill final : PipelinePrefillBase {
   // a drafter: the prefill's tap staging per chunk parity, on device 1 ([cap][taps][hidden] bf16: both
   // devices' walks write their own taps' columns; the host projects a chunk's rows once both have finished it).
   std::array<std::unique_ptr<l0::Mem>, kDepth> taps;
+  // The host route: what device 0's walk writes in place of `taps` (its columns), pinned host memory of the same
+  // layout; device 1 copies the columns into `taps` after the hand-off in.
+  [[=gs::Outside("pinned host memory: outside the device plan")]]
+  std::array<std::unique_ptr<l0::Mem>, kDepth> tap_stage;
   void ensure_taps(l0::Context& d1, size_t bytes) {
     for (auto& m : taps)
       if (!m) m = std::make_unique<l0::Mem>(d1, l0::MemKind::Device, bytes);
+    if (host)
+      for (auto& m : tap_stage)
+        if (!m) m = std::make_unique<l0::Mem>(d1, l0::MemKind::Host, bytes);
   }
   void ensure_mtp(l0::Context& d1, const model::ModelDesc& d) {
     if (mtp_hid) return;
@@ -337,10 +353,11 @@ struct PipelineEngine::PrefillDriver {
   uint32_t df_from = 0;
   const std::vector<PpChunk>* chunks = nullptr;
 
-  // Chunk c's taps: its rows from df_from on into staging j % 2 (r0 = rows: none).
-  prefill::PrefillTaps taps_of(const PpChunk& c, uint32_t j) const {
+  // Chunk c's taps: its rows from df_from on into staging j % 2 (r0 = rows: none) - on the host route device 0's
+  // (`d`) into the staging's host twin.
+  prefill::PrefillTaps taps_of(const PpChunk& c, uint32_t j, uint32_t d = 1) const {
     prefill::PrefillTaps t;
-    t.dst = p.taps[j % kDepth]->ptr();
+    t.dst = (d == 0 && p.host ? p.tap_stage : p.taps)[j % kDepth]->ptr();
     t.sites = df_sites;
     t.n_taps = uint32_t(e.drafter_->tap_layers().size());
     t.r0 = df_from > c.pos ? std::min(df_from - c.pos, c.rows) : 0;
@@ -366,7 +383,7 @@ struct PipelineEngine::PrefillDriver {
       std::memcpy(in, ids.data() + (c.pos - base), size_t(c.rows) * 4);
       p.ready[s]->host_reset();   // device 1's chunk j - 2 waited on it, and is done
       D.cx.timestamp(D.stamps(j));
-      const prefill::PrefillTaps tp0 = df_sites ? taps_of(c, j) : prefill::PrefillTaps{};
+      const prefill::PrefillTaps tp0 = df_sites ? taps_of(c, j, 0) : prefill::PrefillTaps{};
       prefill::step_stage(D.cx, D.kc, D.scratch, S.model, e.max_len_, ctl, c.pos, c.rows, in,
                           S.persist.gdn_state, S.persist.conv_ring, S.persist.kv_k, S.persist.kv_v,
                           S.persist.kv_lay, backend, q(0), S.range, df_sites ? &tp0 : nullptr);
@@ -391,6 +408,7 @@ struct PipelineEngine::PrefillDriver {
     D.cx.wait_event(p.ready[s]->handle());
     D.cx.copy(D.scratch.resid.ptr(), p.slot(j), rows_bytes);
     D.cx.copy(D.scratch.norm_sumsq.ptr(), p.slot(j) + L.sumsq_off, L.sumsq_bytes);
+    if (df_sites && p.host) taps_in(c, j, S.range.first);
     D.cx.timestamp(D.stamps(j));
     const prefill::PrefillTaps tp1 = df_sites ? taps_of(c, j) : prefill::PrefillTaps{};
     prefill::step_stage(D.cx, D.kc, D.scratch, S.model, e.max_len_, ctl, c.pos, c.rows, nullptr,
@@ -400,6 +418,19 @@ struct PipelineEngine::PrefillDriver {
     D.cx.timestamp(D.stamps(j) + 1);
     shadow(D, S, c, s);
     D.cx.signal(D.done[s]->handle());
+  }
+
+  // The host route: device 0's tap columns of chunk j (the taps of the sites before `first`, taps 0 .. n0 - 1 - the
+  // tapped layers ascend) from the host twin into device 1's staging, rows r0 on: one 2D copy.
+  void taps_in(const PpChunk& c, uint32_t j, uint32_t first) {
+    const prefill::PrefillTaps t = taps_of(c, j);
+    size_t n0 = 0;
+    for (uint32_t site = 0; site < first; ++site) n0 += df_sites->at(site).size();
+    if (n0 == 0 || t.r0 >= c.rows) return;
+    const size_t row = size_t(e.st(1).model.desc->hidden) * 2, pitch = size_t(t.n_taps) * row,
+                 at = size_t(t.r0) * pitch;
+    p.dev[1]->cx.copy_2d(static_cast<uint8_t*>(t.dst) + at, pitch, p.tap_stage[j % kDepth]->as<uint8_t>() + at,
+                         pitch, n0 * row, c.rows - t.r0);
   }
 
   // Engine::prefill's MTP steps for chunk j, on device 1's list in order (the file
@@ -597,7 +628,7 @@ void PipelineEngine::prepare_prefill() {
           prefill::step_chunk_launches(d, b, C, kv_) + prefill::step_cut_extra_launches(d))
         throw std::logic_error("runtime::PipelineEngine::prepare_prefill: the two stages' launches "
                                "at C = " + std::to_string(C) + " do not add up to one card's");
-    pf_ = std::make_unique<PipelinePrefill>(st(0).ctx, st(1).ctx, d, max_len_, cap);
+    pf_ = std::make_unique<PipelinePrefill>(st(0).ctx, st(1).ctx, d, max_len_, cap, opt_.host_landing);
   }
   if (mtp()) as_pf(*pf_).ensure_mtp(st(1).ctx, d);
   if (kv_ == KvCache::Int8)

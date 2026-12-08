@@ -76,9 +76,10 @@ Inkling 2 Mini runs its own release:
 ## Install
 
 The host needs Linux with the `xe` kernel driver (the container uses the host's kernel); the fast single session on two cards needs peer-to-peer between them (native
-from kernel 7.4), or runs without it with `--parallel tp --tp-landing host`. Two cards also need the cards' GuC
-firmware 70.83.0 or newer: older versions (Ubuntu 26.04 ships 70.58.0) hang a card now and then in a two-card prompt
-pass. How to check and update it: [docs/guc-firmware.md](docs/guc-firmware.md). The image brings the rest:
+from kernel 7.4), or runs without it with `--parallel tp --tp-landing host` (and `pp` with `--pp-landing host`). Two
+cards also need the cards' GuC firmware 70.83.0 or newer: older versions (Ubuntu 26.04 ships 70.58.0) hang a card now
+and then in a two-card prompt pass. How to check and update it: [docs/guc-firmware.md](docs/guc-firmware.md). The image
+brings the rest:
 
 ```sh
 docker pull urakozz/intel-arc-inference-server:1.6.0

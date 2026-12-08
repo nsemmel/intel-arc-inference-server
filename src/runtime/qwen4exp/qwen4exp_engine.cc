@@ -96,10 +96,11 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
     if (devices[1]->handle() != devices[0]->handle())
       throw std::invalid_argument("runtime::qwen4exp::Qwen4ExpEngine: device 1 is not a view of device 0's Level Zero "
                                   "context");
-    if (!devices[0]->can_access_peer(*devices[1]))
+    if (!opt.host_landing && !devices[0]->can_access_peer(*devices[1]))
       throw std::runtime_error("--parallel pp: device 0 (" + devices[0]->name() + ") cannot access device 1's memory "
                                "(zeDeviceCanAccessPeer is false), and the hand-off writes it. Peer access needs the "
-                               "P2P-capable kernel and both cards under one root complex (docs/01-hardware.md)");
+                               "P2P-capable kernel and both cards under one root complex (docs/01-hardware.md); "
+                               "--pp-landing host crosses through host memory instead");
     if (opt.timeout_ms == 0)
       throw std::invalid_argument("runtime::qwen4exp::Qwen4ExpEngine: a hand-off needs a non-zero bound");
   }
@@ -153,7 +154,10 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
       st(pd).buffers.ple_ready = q().ple_ready->handle();
     }
     if (p.devices == 2) {
-      q().link = std::make_unique<PipelineLink>(*devices[0], *devices[1], landing_layout_rows(d, spec ? spec_rows : kM));
+      q().link = std::make_unique<PipelineLink>(*devices[0], *devices[1], landing_layout_rows(d, spec ? spec_rows : kM),
+                                                opt.host_landing);
+      if (opt.host_landing && drafter_)   // device 0's taps of the request's verify rows, through host memory
+        q().link->tap_stage = std::make_unique<l0::Mem>(*devices[0], l0::MemKind::Host, drafter_->taps().size());
       q().binding = q().link->binding();
     }
     if (seq_ == 0) {
@@ -240,7 +244,7 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
           ls.kind = ListKind::Verify;
           ls.M = M;
           ls.opt = cap_;
-          ls.df_taps = drafter_->taps().ptr();
+          ls.df_taps = df_taps_of(i);
           ls.df_layers = &drafter_->tap_layers();
           st(i).verify.push_back(build(st(i).ctx, model_, model_.parts[i], st(i).buffers, q().link ? &q().binding : nullptr,
                                        nullptr, nullptr, ls));
@@ -256,11 +260,14 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
         ls.kind = ListKind::GdnFlush;
         st(i).flush.emplace(build(st(i).ctx, model_, model_.parts[i], st(i).buffers, nullptr, nullptr, nullptr, ls));
       }
-      if (seq_ == 0)   // one staging: a prefill runs alone
+      if (seq_ == 0) {   // one staging: a prefill runs alone
         df_staging_ = std::make_unique<l0::Mem>(st(p.devices - 1).ctx, l0::MemKind::Device,
                                                 df_staging_bytes(d.hidden, uint32_t(drafter_->tap_layers().size()),
                                                                  df_staging_rows(drafter_->window(), d.seqs,
                                                                                  p.devices * model_.pf_rows)));
+        if (opt.host_landing && p.devices == 2)   // device 0's walk writes its taps' columns here instead
+          df_staging_host_ = std::make_unique<l0::Mem>(*devices[0], l0::MemKind::Host, df_staging_->size());
+      }
     }
     // The 8-row verify lists at M = 5..8 (the drafter's 4..7 drafts; with the head for its tests only:
     // CaptureOptions::eight_rows), where their binaries are built (B70_VERIFY_M8): one marker names the block - a
@@ -277,7 +284,7 @@ Qwen4ExpEngine::Qwen4ExpEngine(std::vector<l0::Context*> devices, loader::Q4Load
         ls.M = M;
         ls.opt = cap_;
         if (drafter_) {
-          ls.df_taps = drafter_->taps().ptr();
+          ls.df_taps = df_taps_of(i);
           ls.df_layers = &drafter_->tap_layers();
         }
         const MtpBinding* hb = mtp ? &q().mtp_bind : nullptr;
@@ -329,7 +336,10 @@ void Qwen4ExpEngine::build_rows() {
     G.st = std::make_unique<Stage>(stage_ctx(0), d, p, 0, max_len_, true, kWideRows);
     if (pp) {
       G.st1 = std::make_unique<Stage>(stage_ctx(1), d, p, 1, max_len_, true, kWideRows);
-      G.link = std::make_unique<PipelineLink>(stage_ctx(0), stage_ctx(1), landing_layout_rows(d, kWideRows));
+      G.link = std::make_unique<PipelineLink>(stage_ctx(0), stage_ctx(1), landing_layout_rows(d, kWideRows),
+                                              opt_.host_landing);
+      if (opt_.host_landing && df)   // device 0's taps of the group's rows, through host memory
+        G.link->tap_stage = std::make_unique<l0::Mem>(stage_ctx(0), l0::MemKind::Host, size_t(kWideRows) * tap_row);
       G.bind = G.link->binding();
     }
     // a set's list on device `dev` over its runs at `rows` rows each
@@ -344,7 +354,9 @@ void Qwen4ExpEngine::build_rows() {
       ls.opt = cap_;
       ls.runs = rr;
       if (df) {   // every row's taps into the drafter's row taps (row r at row r of the group's 16)
-        ls.df_taps = static_cast<uint8_t*>(drafter_->rows_taps().ptr()) + g * kWideRows * tap_row;
+        ls.df_taps = dev == 0 && G.link && G.link->tap_stage
+                         ? G.link->tap_stage->ptr()
+                         : static_cast<uint8_t*>(drafter_->rows_taps().ptr()) + g * kWideRows * tap_row;
         ls.df_layers = &drafter_->tap_layers();
       }
       return build(s.ctx, model_, model_.parts[dev], s.buffers, pp ? &G.bind : nullptr, nullptr, nullptr, ls);

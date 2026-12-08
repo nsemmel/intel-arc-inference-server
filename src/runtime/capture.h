@@ -245,7 +245,8 @@ CapturedStep build_gdn_flush(l0::Context& ctx, const loader::LoadedModel& m, Dec
 //
 // The hand-off: out, two device-to-device copies into the landing
 // buffer (peer writes by the copy path), then a barrier signalling `link.event`; in, a wait on
-// `link.event`, then two local copies from the landing buffer into `resid` / `norm_sumsq`.
+// `link.event`, then two local copies from the landing buffer into `resid` / `norm_sumsq`. On the host route the
+// landing is pinned host memory, so out and in are a copy each way through it, ordered by the same event.
 // The per-kind state indices are the stage's own (GDN slice g of `b.gdn_state` is the
 // model's GDN layer st.gdn_first + g), and `m.layer_small` is indexed by
 // layer - st.first. The labels keep the model's layer numbers ("L32 ..."). No residual tap,
@@ -255,6 +256,10 @@ struct StageLink {
   void* land_sumsq = nullptr;   // its norm sums
   size_t resid_cap = 0, sumsq_cap = 0;   // what the landing regions hold
   ze_event_handle_t event = nullptr;   // the cross-device event (l0::SyncEvent)
+  // The host route beside a drafter (PipelineLink::tap_stage): the tap buffer device 0's tap verify lists write in
+  // pinned host memory. The last stage's tap verify list copies device 0's taps from it into the drafter's buffer
+  // after its hand-off in. Null on the peer route, where device 0 writes the drafter's buffer itself.
+  const void* tap_stage = nullptr;
 };
 CapturedStep build_stage(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
                          const PpStage& st, const StageLink& link);
@@ -289,7 +294,8 @@ CapturedStep build_stage_draft(l0::Context& ctx, const loader::LoadedModel& m, D
 // the hand-off of M rows, and the taps of THIS stage's sites (a tap whose site - the input fold of the tapped
 // layer's successor - lies in the stage) copied into `tv.taps`, the drafter's buffer on the last device: from device
 // 0 that is a device-to-device copy into the other card's memory, appended before the hand-off out and so ordered
-// before the cross-device event. Launches: pp_stage_launches (the taps are copies); the two stages' lists add up to build_verify_taps' decode_launches.
+// before the cross-device event. On the host route device 0's `tv.taps` is link.tap_stage, and the last stage copies
+// those columns into the drafter's buffer after its hand-off in. Launches: pp_stage_launches (the taps are copies); the two stages' lists add up to build_verify_taps' decode_launches.
 CapturedStep build_stage_verify_taps(l0::Context& ctx, const loader::LoadedModel& m, DecodeBuffers& b,
                                      const PpStage& st, const StageLink& link, const TapVerify& tv, uint32_t M,
                                      const CaptureOptions& opt = {});

@@ -260,8 +260,12 @@ struct Flags {
   std::string parallel = "auto";
   [[=Help("peer|host", "--parallel tp: where a crossing lands. peer (the default): the other\n"
                        "card's VRAM (needs peer access); host: pinned host memory both cards\n"
-                       "reach, for cards without peer access. Not for pp.")]]
+                       "reach, for cards without peer access. Not for pp (--pp-landing).")]]
   std::string tp_landing = "peer";
+  [[=Help("peer|host", "--parallel pp: where the hand-off lands. peer (the default): device 1's\n"
+                       "VRAM (needs peer access); host: pinned host memory, two copies a crossing,\n"
+                       "for cards without peer access (every model but Kolibri-1).")]]
+  std::string pp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N) (auto: the split whose heavier card\n"
                     "holds the fewest bytes). An override, for experiments; it implies pp.")]]
   Arg<std::string> pipeline_split{"auto"};
@@ -883,13 +887,8 @@ int serve_inkling(const std::string& path, const Flags& f, server::Options optio
     if (draft)
       set_depth_costs(checkpoint.dflash() ? (is_tp ? std::span<const ri::DepthCost>(ri::kTpDflashCosts) : ri::kPpDflashCosts)
                                           : is_tp ? std::span<const ri::DepthCost>(ri::kTpCosts) : ri::kPpCosts);
-    E engine = [&] {
-      if constexpr (std::is_same_v<E, ri::TpEngine>) {   // the host route reaches tp only (pp keeps its peer check)
-        return E(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass, f.tp_landing == "host");
-      } else {
-        return E(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass);
-      }
-    }();
+    E engine(d0, c1, checkpoint, len, draft, pp_chunk, kv8, int8_pass,
+             (is_tp ? f.tp_landing : f.pp_landing) == "host");   // the host route (no peer access)
     for (uint32_t i = 0; i < 2; ++i)
       std::print(stderr, "{}\n", runtime::format_memory(i ? "card 1" : "card 0", engine.memory(i),
                                                          i ? c1.memory_bytes() : d0.memory_bytes()));
@@ -1424,9 +1423,10 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
   std::vector<l0::Context*> ctx = {c0.get()};
   if (c1 && !replica) ctx.push_back(c1.get());
   const std::array<size_t, runtime::kPpDevices> dev{c0->memory_bytes(), c1 ? c1->memory_bytes() : c0->memory_bytes()};
-  if (devs == 2 && !da.pipe.tp() && !c0->can_access_peer(*c1))
+  if (devs == 2 && !da.pipe.tp() && !da.host_landing && !c0->can_access_peer(*c1))
     throw std::runtime_error("--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer is false), "
-                             "and the hand-off writes it (docs/01-hardware.md)");
+                             "and the hand-off writes it (docs/01-hardware.md); --pp-landing host crosses through host "
+                             "memory instead");
   const cq::Settled s = cq::settle(full, da, dev, a.snapshot_dir, files->ple ? &*files->ple : nullptr);
   loader::Q4LoadedModel model = [&] {
     StdoutToStderr redirect;
@@ -1584,6 +1584,7 @@ int serve_qwen4exp(const cli::qwen4exp::ServeArgs& a, server::Options options,
     std::print(stderr, "layers: {:d} of the checkpoint's {:d} (--layers: development mode)\n", model.desc.layers,
                model.checkpoint_layers);
   runtime::PipelineOptions opt;
+  opt.host_landing = da.host_landing;   // --pp-landing host
   runtime::qwen4exp::Qwen4ExpEngine engine(ctx, std::move(model), s.max_len, /*debug_tap=*/false, opt, {},
                                            da.host_experts, drafter ? &drafter->d : nullptr);
   if (drafter) drafter->attach(engine, ctx, s.max_len);
@@ -1900,17 +1901,18 @@ struct PipeServe {
   cli::PipelineArgs pipe;
   std::vector<uint32_t> eos;
   cli::dflash::Args dflash;   // --spec dflash --parallel pp (the drafter on device 1)
+  bool host_landing = false;  // --pp-landing host: the crossings through pinned host memory (no peer access needed)
 };
 
 int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options, TokAdapter& tokenizer,
                    TemplateAdapter& chat_template) {
   cli::require_two_devices(l0::Context::gpu_count());
   l0::Context d1(d0, cli::active_pair[1]);
-  if (!d0.can_access_peer(d1))
+  if (!a.host_landing && !d0.can_access_peer(d1))
     throw std::runtime_error(
         "--parallel pp: device 0 cannot access device 1's memory (zeDeviceCanAccessPeer 0 -> 1 is false), "
         "and the hand-off writes it. Peer access needs the P2P-capable kernel and both cards "
-        "under one root complex (docs/01-hardware.md)");
+        "under one root complex (docs/01-hardware.md); --pp-landing host crosses through host memory instead");
   loader::LoadedModel full = [&] {
     StdoutToStderr redirect;
     return loader::load(d0, a.snapshot_dir, cli::load_len(a.max_len_arg, a.trained),
@@ -1940,7 +1942,7 @@ int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options,
     pf.chunk_cap = runtime::pp_chunk_cap_that_fits(d, settled.split, settled.max_len, w, dev, a.mem_reserve,
                                                    a.kv_cache, pf, extras);
   std::vector<loader::LoadedModel> stages =
-      runtime::place_stages(d0, d1, std::move(full), settled.split, /*drafter=*/a.dflash.on);
+      runtime::place_stages(d0, d1, std::move(full), settled.split, /*drafter=*/a.dflash.on, a.host_landing);
   if (stages[0].max_len != settled.max_len) {   // auto loaded at a small length: re-table both
     loader::set_max_len(d0, stages[0], settled.max_len);
     loader::set_max_len(d1, stages[1], settled.max_len);
@@ -1953,6 +1955,7 @@ int serve_pipeline(l0::Context& d0, const PipeServe& a, server::Options options,
                                                                a.dflash.max_k);
   }
   runtime::PipelineOptions opt;
+  opt.host_landing = a.host_landing;
   runtime::PipelineEngine engine(d0, d1, std::move(stages), settled.max_len, opt, a.kv_cache, drafter.get());
   if (drafter)
     drafter->attach_target(d1, engine.model(1), engine.buffers(1).control, settled.max_len);
@@ -2432,8 +2435,17 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--tp-landing expects peer or host, got '" + f.tp_landing + "'");
   if (f.tp_landing == "host" && f.parallel != "tp")
     throw std::runtime_error("--tp-landing host belongs to --parallel tp");
-  cli::allow_pair_without_peer = f.parallel == "replica" || f.tp_landing == "host";
+  // --pp-landing, as --tp-landing (the families without a pp host route refused here, before their dispatch)
+  if (f.pp_landing != "peer" && f.pp_landing != "host")
+    throw std::runtime_error("--pp-landing expects peer or host, got '" + f.pp_landing + "'");
+  if (f.pp_landing == "host" && f.parallel != "pp")
+    throw std::runtime_error("--pp-landing host belongs to --parallel pp");
+  if (f.pp_landing == "host" && cli::kolibri::is_kolibri(path))
+    throw std::runtime_error("--pp-landing host: Kolibri-1's pipeline has no host route; it needs peer access");
+  cli::allow_pair_without_peer = f.parallel == "replica" || f.tp_landing == "host" || f.pp_landing == "host";
   if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
+  if (f.pp_landing == "host")
+    std::print(stderr, "pp: the hand-off crosses through pinned host memory (--pp-landing host)\n");
   // Inkling 2 Mini (model_type inkling2_loop) has its own flags' rules, its engine and its modes (one card,
   // replica) - dispatched before the Qwen family's.
   if (cli::inkling2::is_inkling2(path)) {
@@ -2744,7 +2756,7 @@ int run(int argc, char** argv) {
     qa.pp_backend_given = have_pp_backend;
     qa.pp_backend = pp_backend;
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
-    qa.host_landing = f.tp_landing == "host";
+    qa.host_landing = f.tp_landing == "host" || f.pp_landing == "host";
     qs.mtp_k = mtp_k;       // the deepest K; the server picks each iteration's (options.mtp_adaptive)
     qs.dflash = dflash;     // --spec dflash: the drafter in place of the head
     qa.load_mtp = qs.loads_head();
@@ -2902,6 +2914,7 @@ int run(int argc, char** argv) {
     ps.pipe = pipe;
     ps.eos = eos;
     ps.dflash = dflash;
+    ps.host_landing = f.pp_landing == "host";
     return serve_pipeline(*d0, ps, options, tokenizer, chat_template);
   }
   l0::Context& context = *d0;

@@ -140,6 +140,11 @@ struct Flags {
                        "card's VRAM, which needs peer access between the cards; host: pinned\n"
                        "host memory both cards reach, for cards without peer access.")]]
   std::string tp_landing = "peer";
+  [[=Help("peer|host", "--parallel pp: where the hand-off lands. peer (the default): device 1's\n"
+                       "VRAM, which needs peer access from device 0; host: pinned host memory,\n"
+                       "two copies a crossing, for cards without peer access (every model but\n"
+                       "Kolibri-1).")]]
+  std::string pp_landing = "peer";
   [[=Help("auto|N", "pp: device 0 runs layers [0, N); an override, it implies pp.")]] Arg<std::string> pipeline_split{"auto"};
   [[=Help("N|auto", "Kolibri-1 / Qwen3.8-Flash-Next: load only the first N layers\n"
                     "(development mode; Flash-Next also takes auto). Flash-Next without it loads whole: the\n"
@@ -971,7 +976,7 @@ int run_inkling(const std::string& path, const Flags& f) {
       std::print(stderr, "{}\n", runtime::format_memory(("Inkling tp, card " + std::to_string(i)).c_str(),
                                                          split->memory(i), i ? ctx1->memory_bytes() : card));
   } else if (pp) {
-    two.emplace(ctx, *ctx1, checkpoint, length.value, draft, planned_chunk, kv8, int8_pass);
+    two.emplace(ctx, *ctx1, checkpoint, length.value, draft, planned_chunk, kv8, int8_pass, f.pp_landing == "host");
     for (uint32_t i = 0; i < 2; ++i)
       std::print(stderr, "{}\n", runtime::format_memory(("Inkling pp, card " + std::to_string(i)).c_str(),
                                                          two->memory(i), i ? ctx1->memory_bytes() : card));
@@ -1195,8 +1200,17 @@ int run(int argc, char** argv) {
     throw std::runtime_error("--tp-landing expects peer or host, got '" + f.tp_landing + "'");
   if (f.tp_landing == "host" && f.parallel != "tp")
     throw std::runtime_error("--tp-landing host belongs to --parallel tp");
-  cli::allow_pair_without_peer = f.tp_landing == "host";
+  // --pp-landing, as --tp-landing (the families without a pp host route refused here, before their dispatch)
+  if (f.pp_landing != "peer" && f.pp_landing != "host")
+    throw std::runtime_error("--pp-landing expects peer or host, got '" + f.pp_landing + "'");
+  if (f.pp_landing == "host" && f.parallel != "pp")
+    throw std::runtime_error("--pp-landing host belongs to --parallel pp");
+  if (f.pp_landing == "host" && cli::kolibri::is_kolibri(path))
+    throw std::runtime_error("--pp-landing host: Kolibri-1's pipeline has no host route; it needs peer access");
+  cli::allow_pair_without_peer = f.tp_landing == "host" || f.pp_landing == "host";
   if (f.tp_landing == "host") std::print(stderr, "tp: crossings land in pinned host memory (--tp-landing host)\n");
+  if (f.pp_landing == "host")
+    std::print(stderr, "pp: the hand-off crosses through pinned host memory (--pp-landing host)\n");
   if (inkling) return run_inkling(path, f);
   const std::string ids_path = f.ids;
   uint32_t n = f.n.value, depth = f.depth.value, tg = f.tg.value, steps = f.steps.value,
@@ -1416,7 +1430,7 @@ int run(int argc, char** argv) {
     qa.kv8 = kv_cache == runtime::KvCache::Int8;
     qa.profile = profile;
     qa.seqs = f.max_num_seqs.value;
-    qa.host_landing = f.tp_landing == "host";
+    qa.host_landing = f.tp_landing == "host" || f.pp_landing == "host";
     return cli::qwen4exp::run_decode<StdoutToStderr>(qa);
   }
   if (have_layers)
@@ -1537,6 +1551,7 @@ int run(int argc, char** argv) {
     pa.chunk = pp_chunk;
     pa.pf = pp_path;
     pa.mtp = mtp_on;   // --ids only (synthetic runs refused --spec mtp above)
+    pa.host_landing = f.pp_landing == "host";
     if (bench) pa.ids_first = prompt;
     pa.run_mtp = [&](runtime::PipelineEngine& e) { return generate_mtp(e, n, mtp_auto, mtp_k, lm_head); };
     return cli::run_pipeline_decode<StdoutToStderr>(pa);

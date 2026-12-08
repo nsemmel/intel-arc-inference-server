@@ -83,7 +83,9 @@ The modes:
 - `pp`, pipeline parallel: the first layers on one card and the rest on the other. It runs at about one card's
   speed, but each card holds only half the weights, so it serves models that are too big for one card, holds a longer
   context than one card (Qwen4-35B-A3B and Inkling 2 Mini reach their full 1,048,576 tokens) or has no
-  tensor-parallel path. The prefix cache and the MTP head work across the split.
+  tensor-parallel path. The prefix cache and the MTP head work across the split. The hand-off is a copy into the
+  second card's memory, or, on cards without peer access, two copies through pinned host memory
+  (`--pp-landing host`).
 
 Speed numbers per mode are in the [README](../README.md#performance) and [17-running-models.md](17-running-models.md).
 
@@ -337,7 +339,7 @@ enumerated at all. The engine respects it and never sets it, and under a mask ev
 Before any weight is read, the hardware gate (`cli/hardware_check.h`) checks what the driver shows: one or two Intel
 Arc Pro B70s (vendor 0x8086, device id 0xE223; a B65 runs with a note that it is untested, a B60 only under
 ALLOW_B60_EXPERIMENT=1 with the experimental disclaimer), the Xe-core count the
-kernels are built for (32), and peer access both ways when there are two cards (except `b70-serve --parallel replica` and `--tp-landing host`). The fit checks that run before a
+kernels are built for (32), and peer access both ways when there are two cards (except `b70-serve --parallel replica`, `--tp-landing host` and `--pp-landing host`). The fit checks that run before a
 device opens use the memory sizes the gate read from the cards.
 
 ### What makes this hard
